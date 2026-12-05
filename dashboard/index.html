@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar: pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Token Radar</h1>
+  <p class="tag">Pre-token protocols ranked by implied value, with a farm plan for each. Built from a sealed snapshot of the protocol universe; no network, no wallet, research only.</p>
+  <div id="stats" class="stats"></div>
+</header>
+
+<section class="controls" aria-label="Filters">
+  <label>Search
+    <input id="q" type="search" placeholder="name or slug" size="20">
+  </label>
+  <label>Category
+    <select id="cat"><option value="all">All categories</option></select>
+  </label>
+  <label>Min TVL (USD)
+    <input id="mintvl" type="number" min="0" step="1000000" value="0">
+  </label>
+  <label>Watchlist
+    <select id="watch">
+      <option value="all">All rows</option>
+      <option value="yes">Watchlist only</option>
+      <option value="no">Below the floor</option>
+    </select>
+  </label>
+  <label>Sort by
+    <select id="sort">
+      <option value="rank">Rank (implied value)</option>
+      <option value="tvl">TVL, high to low</option>
+      <option value="change">7d change, high to low</option>
+      <option value="age">Age, oldest first</option>
+    </select>
+  </label>
+  <button id="reset" type="button">Reset</button>
+</section>
+
+<p id="status" class="status"></p>
+
+<div class="layout">
+  <div class="boardwrap">
+    <table aria-label="Ranked pre-token protocols">
+      <thead><tr>
+        <th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7d</th><th>Age</th><th>Implied value</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p id="count" class="note"></p>
+  </div>
+  <aside id="detail" aria-label="Protocol detail">
+    <p class="note">Select a protocol to see its model inputs and farm plan.</p>
+  </aside>
+</div>
+
+<footer>
+  <p><strong>How the implied value works.</strong> implied = TVL x 0.30 x momentum x maturity x breadth, where momentum follows the 7-day TVL change (clamped, weight 0.40), maturity rises from 0.55 to 1.00 over three years since listing, and breadth adds 2% per chain up to eight. It is a screening heuristic over the snapshot's own figures, not a prediction and not financial advice.</p>
+  <p id="meta" class="note"></p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
