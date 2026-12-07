@@ -3,14 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar: pre-token protocols ranked by implied value</title>
+<title>Token Radar: pre-token protocols ranked by expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="top">
   <h1>Token Radar</h1>
-  <p class="tag">Pre-token protocols ranked by implied value, with a farm plan for each. Built from a sealed snapshot of the protocol universe; no network, no wallet, research only.</p>
+  <p class="tag">Pre-token protocols ranked by expected value: launch value if a token launches, stepped down by the odds it ever does. Odds come from the peers' record in the same snapshot, and every model term is held-out tested below. No network, no wallet, research only.</p>
   <div id="stats" class="stats"></div>
+  <p id="integrity" class="integrity"></p>
 </header>
 
 <section class="controls" aria-label="Filters">
@@ -19,6 +20,15 @@
   </label>
   <label>Category
     <select id="cat"><option value="all">All categories</option></select>
+  </label>
+  <label>Verdict
+    <select id="verdict">
+      <option value="all">All verdicts</option>
+      <option value="FARM">FARM</option>
+      <option value="WATCH">WATCH</option>
+      <option value="WAIT">WAIT</option>
+      <option value="SKIP">SKIP</option>
+    </select>
   </label>
   <label>Min TVL (USD)
     <input id="mintvl" type="number" min="0" step="1000000" value="0">
@@ -32,13 +42,21 @@
   </label>
   <label>Sort by
     <select id="sort">
-      <option value="rank">Rank (implied value)</option>
+      <option value="rank">Rank (expected value)</option>
       <option value="tvl">TVL, high to low</option>
+      <option value="odds">Token odds, high to low</option>
       <option value="change">7d change, high to low</option>
       <option value="age">Age, oldest first</option>
     </select>
   </label>
   <button id="reset" type="button">Reset</button>
+</section>
+
+<section class="sliders" aria-label="Model sandbox">
+  <span class="slab">Model sandbox (re-ranks live):</span>
+  <label>TVL share <input id="s-share" type="range" min="10" max="60" step="5" value="30"><b id="s-share-v">30%</b></label>
+  <label>Momentum weight <input id="s-mom" type="range" min="0" max="100" step="10" value="40"><b id="s-mom-v">40%</b></label>
+  <label>Odds <select id="s-odds"><option value="on">on</option><option value="off">off (launch value only)</option></select></label>
 </section>
 
 <p id="status" class="status"></p>
@@ -47,19 +65,21 @@
   <div class="boardwrap">
     <table aria-label="Ranked pre-token protocols">
       <thead><tr>
-        <th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7d</th><th>Age</th><th>Implied value</th>
+        <th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7d</th><th>Odds</th><th>Expected value</th><th>Verdict</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
     <p id="count" class="note"></p>
+    <div id="lanes" class="lanes"></div>
   </div>
   <aside id="detail" aria-label="Protocol detail">
-    <p class="note">Select a protocol to see its model inputs and farm plan.</p>
+    <p class="note">Select a protocol to see its value waterfall, odds breakdown, size curve and costed farm plan.</p>
   </aside>
 </div>
 
 <footer>
-  <p><strong>How the implied value works.</strong> implied = TVL x 0.30 x momentum x maturity x breadth, where momentum follows the 7-day TVL change (clamped, weight 0.40), maturity rises from 0.55 to 1.00 over three years since listing, and breadth adds 2% per chain up to eight. It is a screening heuristic over the snapshot's own figures, not a prediction and not financial advice.</p>
+  <p><strong>How the expected value works.</strong> Launch value = TVL x 0.30 x momentum x maturity x breadth (momentum from the 7-day TVL change, clamped, weight 0.40; maturity 0.55 to 1.00 over three years since listing; breadth +2% per chain up to eight). Token odds start from the category's live-token base rate in this snapshot, then move with age, size, momentum and chain breadth. Expected value = launch value x token odds. A screening heuristic over the snapshot's own figures, not a prediction and not financial advice.</p>
+  <div id="modelcard" class="modelcard"></div>
   <p id="meta" class="note"></p>
 </footer>
 

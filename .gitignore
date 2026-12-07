@@ -1,0 +1,6 @@
+# Local run output and screenshot scratch: never commit these.
+out/
+chrome-tmp/
+.chrome-tmp/
+shots-tmp/
+*.tar.gz
