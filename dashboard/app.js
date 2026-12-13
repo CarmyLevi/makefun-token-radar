@@ -1,14 +1,16 @@
-// Token Radar v3 dashboard: renders window.RADAR (written by main.ts as
+// Token Radar v4 dashboard: renders window.RADAR (written by main.ts as
 // data.js beside dashboard/). Static and offline: no network calls anywhere.
 //
 // The cover leads with evidence, not adjectives: every number in the hero
 // strip, the model cards and the model section is computed by lib/model.ts
-// from the sealed snapshot at build time — fitted size-curve coefficients,
-// walk-forward error, held-out Brier/AUC on two splits, group ablation,
-// full 758-protocol accounting, 200 bootstrap refits. The board ranks all
-// 209 candidates by expected value (launch value x token odds) with
-// bootstrap rank ranges and hurdle verdicts; the detail panel decomposes
-// each row's value, odds, uncertainty and farm economics.
+// from the sealed snapshot at build time — the winning value estimator's
+// coefficients and sector peer offsets, walk-forward and expanding-window
+// errors, held-out Brier/AUC on two splits, group ablation, full
+// 758-protocol accounting, 200 bootstrap refits. The board ranks all 209
+// candidates by expected value (launch value x token odds) with bootstrap
+// rank ranges and hurdle verdicts; the detail panel decomposes each row's
+// value, odds (including its peer-cohort contribution), uncertainty and
+// farm economics.
 //
 // Deep links (query params, hash also accepted): ?detail=<slug> opens a
 // protocol detail, ?verdict=FARM / ?q= / ?cat= / ?watch=1 / ?sort= preset
@@ -85,17 +87,18 @@
     var o = mc.odds;
     var fs = mc.farm_summary;
     document.getElementById('mcard-value').innerHTML =
-      '<h3>Launch value — fitted size curve</h3>' +
-      '<span class="big">log<sub>10</sub>(mcap) = ' + v.a.toFixed(2) + ' + ' + v.b.toFixed(2) + '·log<sub>10</sub>(TVL)</span><br>' +
-      'OLS on <b>' + v.n_fit + '</b> live protocols with a market cap; sublinear (b &lt; 1: bigger TVL, lower mcap/TVL). ' +
+      '<h3>Launch value — ' + esc(v.method) + '</h3>' +
+      '<span class="big">log<sub>10</sub>(mcap) = ' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 3) + '·log<sub>10</sub>(TVL)<sup>2</sup></span><br>' +
+      'Fitted on <b>' + v.n_fit + '</b> live protocols with a market cap, with sector peer offsets; chosen over the plain OLS curve only because it beat it on both held-out splits. ' +
       'Walk-forward: fit ' + v.wf.fit_n + ' → calibrate x' + v.wf.calibration_factor.toFixed(3) + ' on ' + v.wf.calib_n +
       ' → median factor error <b>x' + v.wf.median_factor_error.toFixed(2) + '</b> on the untouched latest ' + v.wf.test_n + '. ' +
-      'Hash split (fit hash-0 n=' + v.hash_split.fit_n + ' → judge hash-1 n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> — two-split discipline, by time AND by hash.';
+      'Hash split (fit hash-0 n=' + v.hash_split.fit_n + ' → judge hash-1 n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b>; expanding-window WF: <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b> over ' + v.wf_expanding.test_n + ' judged rows.';
     document.getElementById('mcard-odds').innerHTML =
-      '<h3>Token odds — fitted logistic regression</h3>' +
+      '<h3>Token odds — peer-cohort logistic regression</h3>' +
       '<span class="big">Brier ' + o.hash_split.brier.toFixed(3) + ' · AUC ' + o.hash_split.auc.toFixed(3) + '</span><br>' +
       'Hash holdout (' + o.hash_split.holdout_n + ' protocols) vs constant-rate baseline ' + o.hash_split.baseline_brier.toFixed(3) +
       '; time holdout Brier ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) + '. ' +
+      'Peer-cohort rates (category, sector, chain and listing-year cohorts + kNN peers) are computed from the training slice only. ' +
       'Groups kept: <b>' + o.kept_groups.join(', ') + '</b>' + (o.dropped_groups.length ? '; dropped on ablation: <b>' + o.dropped_groups.join(', ') + '</b>' : '') + '.';
     document.getElementById('mcard-farm').innerHTML =
       '<h3>Farm verdicts — $' + FARM.hurdle_per_hour + '/hour hurdle</h3>' +
@@ -216,29 +219,36 @@
       var sel = x.slug === r.slug;
       return '<circle cx="' + px(Math.log10(Math.max(x.tvl_usd, 1))).toFixed(1) + '" cy="' + py(Math.log10(Math.max(x.launch_value_usd, 1))).toFixed(1) + '" r="' + (sel ? 5 : 2) + '" fill="' + (sel ? '#fbbf24' : '#38bdf8') + '" opacity="' + (sel ? 1 : 0.4) + '"/>';
     }).join('');
-    var line = '<line x1="' + px(x0).toFixed(1) + '" y1="' + py(v.a + v.b * x0 + Math.log10(v.wf.calibration_factor)).toFixed(1) +
-      '" x2="' + px(x1).toFixed(1) + '" y2="' + py(v.a + v.b * x1 + Math.log10(v.wf.calibration_factor)).toFixed(1) + '" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4 3"/>';
+    var curvePts = [];
+    for (var t = 0; t <= 20; t++) {
+      var xv = x0 + (x1 - x0) * t / 20;
+      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
+    }
+    var line = '<polyline points="' + curvePts.join(' ') + '" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4 3"/>';
     return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Fitted size curve">' +
       '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#0d1626"/>' + line + dots +
       '<text x="' + pad + '" y="' + (h - 6) + '" fill="#93a5c2" font-size="9">TVL (log) →</text>' +
       '<text x="4" y="12" fill="#93a5c2" font-size="9">launch value (log)</text></svg>' +
-      '<p class="note">Dashed: fitted curve 10<sup>' + v.a.toFixed(2) + ' + ' + v.b.toFixed(2) + '·log10(TVL)</sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + '. Gold dot: ' + esc(r.name) + ' among all ' + rows.length + ' candidates.</p>';
+      '<p class="note">Dashed: fitted size curve 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ' (sector peer offset x' + r.value_sector_factor.toFixed(2) + ' for ' + esc(r.value_sector) + ' sits inside each dot). Gold dot: ' + esc(r.name) + ' among all ' + rows.length + ' candidates.</p>';
   }
 
   function partBars(r) {
     var parts = [
-      ['Bias', r.odds_parts.bias],
-      ['Size', r.odds_parts.size],
-      ['Age', r.odds_parts.age],
-      ['Momentum', r.odds_parts.momentum],
-      ['Breadth', r.odds_parts.breadth],
-      ['Chain flags', r.odds_parts.chains_flags],
-      ['Category', r.odds_parts.category]
+      ['Bias', r.odds_parts.bias, 'bias'],
+      ['Size', r.odds_parts.size, 'size'],
+      ['Age', r.odds_parts.age, 'age'],
+      ['Momentum', r.odds_parts.momentum, 'momentum'],
+      ['Breadth', r.odds_parts.breadth, 'breadth'],
+      ['Chain flags', r.odds_parts.chains_flags, 'chains-flags'],
+      ['Category', r.odds_parts.category, 'category'],
+      ['Peer cohorts', r.odds_parts.peer, 'peer'],
+      ['Chain identity', r.odds_parts.chain_id, 'chain-id'],
+      ['Name & peers', r.odds_parts.name_extra, 'name-extra']
     ];
     var max = Math.max.apply(null, parts.map(function (p) { return Math.abs(p[1]); }).concat([0.1]));
     return parts.map(function (p) {
       var val = p[1];
-      var dropped = mc.odds.dropped_groups.indexOf(p[0].toLowerCase().replace(' ', '-')) !== -1;
+      var dropped = mc.odds.dropped_groups.indexOf(p[2]) !== -1;
       var widthPct = Math.abs(val) / max * 50;
       var left = val >= 0 ? 50 : 50 - widthPct;
       var color = dropped ? '#64748b' : val >= 0 ? '#34d399' : '#f87171';
@@ -279,7 +289,7 @@
         '<span>Age</span><b>' + fmtAge(r.age_days) + '</b>' +
       '</div>' +
       '<h3>Value decomposition</h3><div class="wf">' +
-        '<div><span>Size-curve prediction (uncalibrated)</span><b>' + fmtFull(r.value_raw_pred_usd) + '</b></div>' +
+        '<div><span>Model prediction (uncalibrated, incl. sector peer offset x' + r.value_sector_factor.toFixed(2) + ' for ' + esc(r.value_sector) + ')</span><b>' + fmtFull(r.value_raw_pred_usd) + '</b></div>' +
         '<div><span>x walk-forward calibration ' + v.wf.calibration_factor.toFixed(3) + '</span><b>' + fmtFull(r.launch_value_usd) + '</b></div>' +
         '<div><span>Peer-band check (median mcap/TVL ' + (r.value_band_median_ratio === null ? 'n/a' : r.value_band_median_ratio.toFixed(3)) + ')</span><b>' + (r.value_band_implied_usd === null ? 'n/a' : fmtFull(r.value_band_implied_usd)) + '</b></div>' +
         '<div><span>x token odds ' + Math.round(r.token_odds * 100) + '% = expected value</span><b>' + fmtFull(r.implied_value_usd) + '</b></div>' +
@@ -313,25 +323,28 @@
       return '<tr><td>' + esc(b.label) + '</td><td class="num">' + b.n + '</td><td class="num">' + (b.median_ratio === null ? 'n/a' : b.median_ratio.toFixed(3)) + '</td></tr>';
     }).join('');
     var testRows = v.extra_regressor_test.map(function (t) {
-      return '<tr><td>' + esc(t.regressors) + '</td><td class="num">x' + t.median_factor_error.toFixed(2) + '</td><td class="num">' + t.median_ratio.toFixed(3) + '</td><td class="' + (t.kept ? 'kept' : 'dropped') + '">' + (t.kept ? 'kept' : 'rejected') + '</td></tr>';
+      return '<tr><td>' + esc(t.regressors) + '</td><td class="num">x' + t.median_factor_error.toFixed(2) + '</td><td class="num">x' + t.hash_factor_error.toFixed(2) + '</td><td class="num">' + t.median_ratio.toFixed(3) + '</td><td class="' + (t.kept ? 'kept' : 'dropped') + '">' + (t.kept ? 'kept' : 'rejected') + '</td></tr>';
+    }).join('');
+    var sectorRows = v.sector_factors.map(function (s) {
+      return '<tr><td>' + esc(s.sector) + '</td><td class="num">x' + s.factor.toFixed(2) + '</td></tr>';
     }).join('');
     document.getElementById('panel-value').innerHTML =
-      '<h3>Launch value — fitted size curve</h3>' +
-      '<p>OLS of log<sub>10</sub>(mcap) on log<sub>10</sub>(TVL) over the <b>' + v.n_fit + '</b> live protocols reporting a market cap: <b>a = ' + v.a.toFixed(4) + ', b = ' + v.b.toFixed(4) + '</b>' +
-      (v.extra_regressor ? ' plus a ' + esc(v.extra_regressor) + ' term (' + fmtSigned(v.extra_coef, 4) + ')' : ', no extra regressor') + '. b &lt; 1 is the sublinear size curve: larger TVL carries a lower mcap/TVL multiple.</p>' +
+      '<h3>Launch value — ' + esc(v.method) + '</h3>' +
+      '<p>Four candidate estimators were fitted on the <b>' + v.n_fit + '</b> live protocols reporting a market cap and judged on two held-out splits; the winner ships only because it beat the plain v3 OLS curve on <b>both</b>. Size-curve component: <b>log<sub>10</sub>(mcap) = ' + v.a.toFixed(4) + ' ' + fmtSigned(v.b, 4) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 4) + '·log<sub>10</sub>(TVL)<sup>2</sup></b>, plus age, momentum, chain breadth, an Ethereum flag and the sector peer offsets below. The curve stays sublinear over the board range: larger TVL carries a lower mcap/TVL multiple.</p>' +
       '<p><b>Walk-forward validation</b> (listed_at order, ' + v.wf.dated_n + ' dated fit rows): fit on the earliest ' + v.wf.fit_n + ', calibrate a median-ratio correction of <b>x' + v.wf.calibration_factor.toFixed(4) + '</b> on the next ' + v.wf.calib_n + ', then judge on the untouched latest ' + v.wf.test_n + ': <b>median factor error x' + v.wf.median_factor_error.toFixed(2) + '</b>, median pred/actual ratio ' + v.wf.median_ratio.toFixed(3) + '. The final model refits on all ' + v.n_fit + ' rows and applies that calibration.</p>' +
-      '<p><b>Hash-split validation</b> (two-split discipline: walk-forward by time AND hash split): fit the same OLS curve on the FNV-1a hash-0 live-mcap rows (n=' + v.hash_split.fit_n + ') and judge on the untouched hash-1 rows (n=' + v.hash_split.test_n + '): <b>median factor error x' + v.hash_split.median_factor_error.toFixed(2) + '</b>, median pred/actual ratio ' + v.hash_split.median_ratio.toFixed(3) + ' (plain curve, no calibration). The two splits agree that launch values are order-of-magnitude estimates, which is why every row also ships a bootstrap interval. The error is reported, not hidden.</p>' +
-      '<table><thead><tr><th>Regressor test (walk-forward)</th><th class="num">Median factor</th><th class="num">Median ratio</th><th>Verdict</th></tr></thead><tbody>' + testRows + '</tbody></table>' +
+      '<p><b>Hash-split validation</b> (two-split discipline: walk-forward by time AND hash split): fit on the FNV-1a hash-0 live-mcap rows (n=' + v.hash_split.fit_n + ') and judge on the untouched hash-1 rows (n=' + v.hash_split.test_n + '): <b>median factor error x' + v.hash_split.median_factor_error.toFixed(2) + '</b>, median pred/actual ratio ' + v.hash_split.median_ratio.toFixed(3) + ' (no calibration). <b>Expanding-window walk-forward</b> (refit before each later block, ' + v.wf_expanding.blocks + ' blocks, ' + v.wf_expanding.test_n + ' judged rows): <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b>. Launch values remain order-of-magnitude estimates — the residual scatter around any TVL curve is wide — which is why every row also ships a bootstrap interval. The error is reported, not hidden.</p>' +
+      '<table><thead><tr><th>Candidate estimator</th><th class="num">WF factor</th><th class="num">Hash factor</th><th class="num">WF median ratio</th><th>Verdict</th></tr></thead><tbody>' + testRows + '</tbody></table>' +
+      '<table><thead><tr><th>Sector peer offset</th><th class="num">Factor</th></tr></thead><tbody>' + sectorRows + '</tbody></table>' +
       '<table><thead><tr><th>TVL band (peer check)</th><th class="num">Live n</th><th class="num">Median mcap/TVL</th></tr></thead><tbody>' + bandRows + '</tbody></table>' +
-      '<p class="note">Momentum and maturity adjustments from v2 were dropped: neither extra regressor reduced the walk-forward median factor error.</p>';
+      '<p class="note">Sectors are a fixed keyword grouping of the snapshot categories (dex, lending, cdp-stable, yield, staking, bridge, derivs, rwa, liquid, other); offsets are ridge-shrunk inside the Huber fit, and the bagged winner takes the median prediction of 60 bootstrap refits.</p>';
 
     var ablRows = o.ablation.map(function (a) {
       return '<tr><td>' + esc(a.group) + '</td><td class="num">' + a.brier_without.toFixed(4) + '</td><td class="' + (a.helps ? 'kept' : 'dropped') + '">' + (a.helps ? 'kept' : 'dropped') + '</td></tr>';
     }).join('');
     var w = o.weights;
     document.getElementById('panel-odds').innerHTML =
-      '<h3>Token odds — fitted logistic regression</h3>' +
-      '<p>Full-batch gradient descent (lr ' + o.gd.lr + ', ' + o.gd.iters + ' iterations, L2 ' + o.gd.l2 + '/n) on all ' + acc.total + ' protocols, live-token = 1. Features: size (log TVL + square), age, 7d momentum, chain breadth, chain flags, category one-hots.</p>' +
+      '<h3>Token odds — peer-cohort logistic regression</h3>' +
+      '<p>' + esc(o.fit.method) + ' (ridge lambda ' + o.fit.lam + ', bias exempt) on all ' + acc.total + ' protocols, live-token = 1. Features: size (log TVL, square, interactions), age, 7d momentum, chain breadth, chain flags, category one-hots, peer-cohort live rates (category, sector, category x chain, category x TVL-band, category x age-band, listing-year cohorts, chain rates, kNN peer fraction), top-chain identity flags, and name/peer-relative extras. Every peer statistic is computed from the training slice only — held-out rows never contribute to their own peer features.</p>' +
       '<table><thead><tr><th>Held-out split</th><th class="num">Fit / holdout</th><th class="num">Brier</th><th class="num">AUC</th><th class="num">Baseline Brier</th></tr></thead><tbody>' +
       '<tr><td>Slug-hash half split</td><td class="num">' + o.hash_split.fit_n + ' / ' + o.hash_split.holdout_n + '</td><td class="num"><b>' + o.hash_split.brier.toFixed(4) + '</b></td><td class="num">' + o.hash_split.auc.toFixed(4) + '</td><td class="num">' + o.hash_split.baseline_brier.toFixed(4) + '</td></tr>' +
       '<tr><td>listed_at time split</td><td class="num">' + o.time_split.fit_n + ' / ' + o.time_split.holdout_n + '</td><td class="num"><b>' + o.time_split.brier.toFixed(4) + '</b></td><td class="num">' + o.time_split.auc.toFixed(4) + '</td><td class="num">' + o.time_split.baseline_brier.toFixed(4) + '</td></tr>' +

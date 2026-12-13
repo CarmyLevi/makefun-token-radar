@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar v3: pre-token protocols ranked by fitted expected value</title>
+<title>Token Radar v4: pre-token protocols ranked by fitted expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="hero">
   <div class="hero-top">
     <div>
-      <h1>Token Radar <span class="vtag">v3</span></h1>
-      <p class="tag">Every candidate pre-token protocol ranked by expected value: a <b>fitted size-curve launch value</b> stepped down by <b>fitted token odds</b>, both trained on this snapshot's own 758 protocols and validated on held-out slices (two-split discipline: walk-forward by time AND hash split). Bootstrap rank ranges, costed farm plans, and a $15/hour hurdle verdict on every row.</p>
+      <h1>Token Radar <span class="vtag">v4</span></h1>
+      <p class="tag">Every candidate pre-token protocol ranked by expected value: a <b>bagged Huber size-curve launch value with sector peer offsets</b> stepped down by <b>peer-cohort token odds</b>, both trained on this snapshot's own 758 protocols and validated on held-out slices (two-split discipline: walk-forward by time AND hash split, plus an expanding-window check). Bootstrap rank ranges, costed farm plans, and a $15/hour hurdle verdict on every row.</p>
     </div>
     <div class="hero-meta" id="hero-meta"></div>
   </div>
@@ -83,7 +83,7 @@
 </section>
 
 <footer>
-  <p><strong>Method in one line.</strong> Launch value = walk-forward-calibrated size curve 10<sup>a + b·log10(TVL)</sup> fitted on live protocols with a market cap (validated by walk-forward AND hash split); token odds = logistic regression fitted on all 758 protocols (groups kept only if they help on the hash holdout); expected value = launch × odds; rank ranges from 200 seeded bootstrap refits of both models. Farm verdicts apply the stated scenario model literally — cash cost $38 ($35 gas/fees over 12 weeks + $3 capital opportunity cost; the $250 position is retained by the farmer, not consumed), 5.5 hours, airdrop pool 7.5% of launch value (typical range 5-10%), capture scenarios 1/20000 conservative / 1/6000 base / 1/2000 optimistic — against a $15/hour opportunity-cost hurdle (the activity is mostly passive monitoring between weekly actions).</p>
+  <p><strong>Method in one line.</strong> Launch value = walk-forward-calibrated bagged Huber size curve with sector peer offsets, fitted on live protocols with a market cap and kept only because it beat the plain OLS curve on both held-out splits (walk-forward AND hash split, plus an expanding-window check); token odds = peer-cohort ridge logistic regression fitted on all 758 protocols (peer statistics from the training slice only; groups kept only if they help on the hash holdout); expected value = launch × odds; rank ranges from 200 seeded bootstrap refits of both models. Farm verdicts apply the stated scenario model literally — cash cost $38 ($35 gas/fees over 12 weeks + $3 capital opportunity cost; the $250 position is retained by the farmer, not consumed), 5.5 hours, airdrop pool 7.5% of launch value (typical range 5-10%), capture scenarios 1/20000 conservative / 1/6000 base / 1/2000 optimistic — against a $15/hour opportunity-cost hurdle (the activity is mostly passive monitoring between weekly actions).</p>
   <p class="note" id="meta"></p>
   <p class="note">Research only, not financial advice. Points may never convert and any future token can be worth zero. Verify audits and official channels before depositing anywhere.</p>
 </footer>

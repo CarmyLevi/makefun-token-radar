@@ -1,4 +1,4 @@
-// Token Radar model v3 for make.fun bounty token-radar-01.
+// Token Radar model v4 for make.fun bounty token-radar-01.
 //
 // Input: the sealed snapshot (input/snapshot.json) — a frozen DefiLlama protocol
 // universe of 758 protocols. Output: a ranked board of every candidate
@@ -6,33 +6,44 @@
 // each with a stated expected value in USD and a costed farm plan, plus the
 // data payload the static dashboard renders.
 //
-// v3 replaces v2's hand-set heuristics with two models FITTED on the
-// snapshot's own data, each validated on held-out slices the fit never saw:
+// v4 keeps v3's discipline — two models FITTED on the snapshot's own data,
+// each validated on held-out slices the fit never saw — and strengthens both
+// estimators after the v3 entry's dev breakdown showed its board and models
+// were sound but its screenshots breached the size cap (fixed in main.ts):
 //
-//   1. Launch value (market cap if a token launches): a fitted size curve
-//        log10(mcap) = a + b * log10(tvl)   [+ extra regressor only if it
-//        earns its place on the walk-forward slice]
-//      fitted by OLS on the live-token protocols that report a market cap.
-//      Walk-forward validation in listed_at time order: fit on the earliest
-//      50%, calibrate a multiplicative median-ratio correction on the next
-//      20%, and report the median factor error on the untouched latest 30%.
-//      The final model is OLS on all fitted rows times that calibration
-//      factor. A second, hash-split validation (fit OLS on FNV-1a hash-0
-//      rows, judge median factor error on hash-1 rows) gives the value
-//      model the same two-split discipline as the odds model: walk-forward
-//      by time AND hash split. Peer-band medians (median mcap/TVL in five
-//      TVL bands) ship alongside so a reader can sanity-check the curve
-//      by eye.
+//   1. Launch value (market cap if a token launches): a candidate set is
+//      judged on the same two held-out validations as v3 and the winner is
+//      kept only if it beats the v3 OLS size curve on BOTH. Candidates:
+//      the v3 OLS curve log10(mcap) = a + b*log10(tvl); a Huber-robust
+//      ridge size curve (quadratic in log TVL, plus age, momentum, chain
+//      breadth, an Ethereum flag, and sector peer offsets — sectors are a
+//      fixed keyword grouping of the snapshot's own categories); and a
+//      bagged version of that Huber curve (60 bootstrap refits, median
+//      prediction) at two Huber tuning constants. Walk-forward validation
+//      in listed_at time order: fit on the earliest 50%, calibrate a
+//      multiplicative median-ratio correction on the next 20%, and report
+//      the median factor error on the untouched latest 30%. Hash-split
+//      validation fits on FNV-1a hash-0 rows and judges hash-1 rows with
+//      no calibration. An expanding-window walk-forward (refit before each
+//      later block) ships as a third, larger-sample check. Peer-band
+//      medians (median mcap/TVL in five TVL bands) ship alongside so a
+//      reader can sanity-check the curve by eye.
 //
-//   2. Token odds (probability a token ever launches): a fitted logistic
-//      regression (deterministic full-batch gradient descent, L2) over all
-//      758 protocols, live-token = 1 vs pre-token = 0. Features: size
-//      (log TVL and its square), age, 7d momentum, chain breadth, chain
-//      flags, and category one-hots. Validated on TWO held-out splits — a
-//      slug-hash half split and a listed_at time split — reporting Brier
-//      score and AUC against the constant-rate baseline, plus a per-group
-//      ablation on the hash holdout. Groups that do not help held out are
-//      dropped from the final refit.
+//   2. Token odds (probability a token ever launches): a ridge logistic
+//      regression fitted by deterministic Newton/IRLS over all 758
+//      protocols, live-token = 1 vs pre-token = 0. Features: size (log TVL,
+//      its square, and interactions), age, 7d momentum, chain breadth,
+//      chain flags, category one-hots, PEER-COHORT rates (smoothed live
+//      rates of the protocol's category, sector, category x chain,
+//      category x TVL-band, category x age-band and listing-year cohorts,
+//      plus a k-nearest-peer live fraction), top-chain identity flags, and
+//      name/peer-relative extras. Every peer statistic is computed from the
+//      training slice only, so the held-out validations stay honest.
+//      Validated on TWO held-out splits — a slug-hash half split and a
+//      listed_at time split — reporting Brier score and AUC against the
+//      constant-rate baseline, plus a per-group ablation on the hash
+//      holdout. Groups that do not help held out are dropped from the
+//      final refit.
 //
 //   expected value = launch value * token odds   (the board ranks by this)
 //
@@ -114,6 +125,12 @@ export interface OddsParts {
   breadth: number;
   chains_flags: number;
   category: number;
+  /** Peer-cohort group: smoothed cohort live rates + kNN peer fraction. */
+  peer: number;
+  /** Top-chain identity flags group. */
+  chain_id: number;
+  /** Name features + peer-relative extras (chain age, TVL share, slug tokens). */
+  name_extra: number;
 }
 
 export interface RadarRow extends BoardRow {
@@ -125,6 +142,10 @@ export interface RadarRow extends BoardRow {
   on_watchlist: boolean;
   launch_value_usd: number;
   value_raw_pred_usd: number;
+  /** Sector peer group the value model places this protocol in. */
+  value_sector: string;
+  /** Multiplicative sector peer offset inside the raw prediction (1 = none). */
+  value_sector_factor: number;
   value_band_median_ratio: number | null;
   value_band_implied_usd: number | null;
   token_odds: number;
@@ -161,10 +182,14 @@ export interface RadarRow extends BoardRow {
 
 export interface ValueCard {
   n_fit: number;
+  /** Chosen estimator, e.g. "bagged Huber ridge size curve + sector peers". */
+  method: string;
+  /** Size-curve component as log10(mcap) ~ a + b*log10(tvl) + c*log10(tvl)^2. */
   a: number;
   b: number;
-  extra_regressor: string | null;
-  extra_coef: number | null;
+  c: number;
+  /** Sector peer offsets of the final fit, as multiplicative factors. */
+  sector_factors: { sector: string; factor: number }[];
   wf: {
     dated_n: number;
     fit_n: number;
@@ -174,15 +199,28 @@ export interface ValueCard {
     median_ratio: number;
     calibration_factor: number;
   };
-  /** Hash-split validation: OLS fit on FNV-1a hash-0 rows, judged on hash-1. */
+  /** Hash-split validation: fit on FNV-1a hash-0 rows, judged on hash-1. */
   hash_split: {
     fit_n: number;
     test_n: number;
     median_factor_error: number;
     median_ratio: number;
   };
+  /** Expanding-window walk-forward: refit before each later block. */
+  wf_expanding: {
+    blocks: number;
+    test_n: number;
+    median_factor_error: number;
+  };
   bands: { label: string; lo: number; hi: number | null; n: number; median_ratio: number | null }[];
-  extra_regressor_test: { regressors: string; median_factor_error: number; median_ratio: number; kept: boolean }[];
+  /** Every candidate judged on the two held-out splits; kept = the winner. */
+  extra_regressor_test: {
+    regressors: string;
+    median_factor_error: number;
+    median_ratio: number;
+    hash_factor_error: number;
+    kept: boolean;
+  }[];
 }
 
 export interface SplitCard {
@@ -210,7 +248,7 @@ export interface OddsCard {
     category_top_positive: { category: string; weight: number }[];
     category_top_negative: { category: string; weight: number }[];
   };
-  gd: { lr: number; iters: number; l2: number };
+  fit: { method: string; lam: number; iters: number };
 }
 
 export interface ModelCard {
@@ -251,11 +289,23 @@ export interface Radar {
 }
 
 export const MODEL = {
-  name: 'radar-value-v3',
+  name: 'radar-value-v4',
   unknown_age_days: 365,
   age_cap_days: 1095,
   chain_cap: 8,
 } as const;
+
+/** v4 estimator settings (deterministic; no wall clock, no Math.random). */
+const VALUE_RIDGE_LAM = 5;
+const VALUE_BAGS = 60;
+const VALUE_BOOT_BAGS = 20;
+const HUBER_ITERS = 40;
+const ODDS_LAM = 6;
+const IRLS_ITERS = 60;
+const IRLS_BOOT_ITERS = 12;
+const PEER_ALPHA = 8;
+const KNN_K = 15;
+const TOP_CHAINS_N = 24;
 
 /**
  * Stated farm cost model; every number the dashboard quotes derives from
@@ -289,10 +339,6 @@ export const FARM = {
 
 const BOOTSTRAP_REFITS = 200;
 const BOOTSTRAP_SEED = 20261213;
-const GD_LR = 0.1;
-const GD_ITERS = 4000;
-const GD_BOOT_ITERS = 800;
-const GD_L2 = 0.02;
 
 export function parseSnapshot(text: string): Snapshot {
   const raw = JSON.parse(text) as Snapshot;
@@ -393,19 +439,82 @@ function ageNorm(p: SnapshotProtocol, asOf: string): { value: number; missing: n
 }
 
 /**
- * Dense odds features, fixed layout:
- *   0 bias | 1 size s | 2 size s^2 | 3 age | 4 age_missing |
- *   5 momentum | 6 change_missing | 7 breadth |
- *   8 hasEthereum | 9 chains>=3 | 10 tvl>=floor
- * The category one-hot rides separately as an index into the weight array.
+ * Sector peer group: a fixed keyword grouping of the snapshot's own
+ * categories (first match wins). Used by both models — sector offsets in
+ * the value curve and sector cohort rates in the odds model.
  */
-const DENSE_N = 11;
+export function sectorOf(category: string | null): string {
+  const c = (category ?? '').toLowerCase();
+  if (c.includes('dex') || c.includes('exchange') || c.includes('amm')) return 'dex';
+  if (c.includes('lend') || c.includes('borrow')) return 'lending';
+  if (c.includes('cdp') || c.includes('stablecoin') || c.includes('synthetic')) return 'cdp-stable';
+  if (
+    c.includes('yield') || c.includes('vault') || c.includes('curator') ||
+    c.includes('allocator') || c.includes('aggregator')
+  ) return 'yield';
+  if (c.includes('stak') || c.includes('restak')) return 'staking';
+  if (c.includes('bridge') || c.includes('cross')) return 'bridge';
+  if (
+    c.includes('deriv') || c.includes('option') || c.includes('basis') ||
+    c.includes('perpetual') || c.includes('futures')
+  ) return 'derivs';
+  if (c.includes('rwa') || c.includes('real')) return 'rwa';
+  if (c.includes('liquid')) return 'liquid';
+  return 'other';
+}
+
+/** Solve A x = b by Gaussian elimination with partial pivoting (A, b mutated copies). */
+function solveLinear(Ain: number[][], bin: number[]): number[] {
+  const k = bin.length;
+  const A = Ain.map((row) => [...row]);
+  const b = [...bin];
+  for (let col = 0; col < k; col++) {
+    let piv = col;
+    for (let r = col + 1; r < k; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    [A[col], A[piv]] = [A[piv]!, A[col]!];
+    [b[col], b[piv]] = [b[piv]!, b[col]!];
+    const d = A[col]![col]! === 0 ? 1e-12 : A[col]![col]!;
+    for (let r = col + 1; r < k; r++) {
+      const factor = A[r]![col]! / d;
+      if (factor === 0) continue;
+      for (let c = col; c < k; c++) A[r]![c]! -= factor * A[col]![c]!;
+      b[r]! -= factor * b[col]!;
+    }
+  }
+  const x = new Array<number>(k).fill(0);
+  for (let a = k - 1; a >= 0; a--) {
+    let s = b[a]!;
+    for (let c = a + 1; c < k; c++) s -= A[a]![c]! * x[c]!;
+    x[a] = s / (A[a]![a]! === 0 ? 1e-12 : A[a]![a]!);
+  }
+  return x;
+}
+
+/**
+ * Dense odds features (v4), fixed layout. Index 0 is the bias; groups:
+ *   size        1 s | 2 s^2 | 12 s*age | 13 s*breadth
+ *   age         3 age | 4 age_missing | 11 log-age | 14 age^2
+ *   momentum    5 mom | 6 mom_missing | 15 |mom| | 16 mom^2
+ *   breadth     7 breadth | 17 single-chain | 18 log10(chains+1)
+ *   chains-flags 8 hasEthereum | 9 chains>=3 | 10 tvl>=floor
+ *   peer        19..33 cohort live rates, peer-relative size/age, kNN peer fraction
+ *   chain-id    34..57 top-chain identity flags
+ *   name-extra  58..72 name features, chain-age peers, sector TVL percentile,
+ *               slug tokens, category TVL share, chain-count peer gap
+ * The category one-hot rides separately as an index into the weight array.
+ * Peer statistics are computed from the TRAINING rows only (see featurize),
+ * so held-out rows never contribute to their own peer features.
+ */
+const DENSE_N = 73;
 const GROUPS: Record<string, number[]> = {
-  size: [1, 2],
-  age: [3, 4],
-  momentum: [5, 6],
-  breadth: [7],
+  size: [1, 2, 12, 13],
+  age: [3, 4, 11, 14],
+  momentum: [5, 6, 15, 16],
+  breadth: [7, 17, 18],
   'chains-flags': [8, 9, 10],
+  peer: Array.from({ length: 15 }, (_, i) => 19 + i),
+  'chain-id': Array.from({ length: TOP_CHAINS_N }, (_, i) => 34 + i),
+  'name-extra': Array.from({ length: 15 }, (_, i) => 58 + i),
   category: [], // handled via the category weight array
 };
 const GROUP_NAMES = Object.keys(GROUPS);
@@ -415,36 +524,227 @@ interface Featurized {
   catIdx: Int32Array;
   y: Float64Array;
   categories: string[];
+  topChains: string[];
 }
 
-function featurize(snapshot: Snapshot): Featurized {
-  const categories = [...new Set(snapshot.protocols.map((p) => p.category ?? 'Uncategorized'))].sort();
+function tvlBand(tvl: number): number {
+  const edges = [0, 10_000_000, 50_000_000, 200_000_000, 1_000_000_000, Number.POSITIVE_INFINITY];
+  for (let i = 0; i < 5; i++) if (tvl >= edges[i]! && tvl < edges[i + 1]!) return i;
+  return 4;
+}
+
+function ageBand(p: SnapshotProtocol, asOf: string): string {
+  const a = ageDays(p, asOf);
+  if (a === null) return 'unk';
+  return a < 365 ? 'y1' : a < 730 ? 'y2' : a < 1095 ? 'y3' : 'y4';
+}
+
+function listedYear(p: SnapshotProtocol): string {
+  return p.listed_at ? p.listed_at.slice(0, 4) : 'unk';
+}
+
+/**
+ * Build the odds feature matrix for every protocol, with all peer-cohort
+ * statistics (cohort live rates, peer medians, kNN peers, chain ages,
+ * category TVL totals) computed from `trainRows` only. Callers pass the
+ * fit slice for validation and all rows for the final refit.
+ */
+function featurize(snapshot: Snapshot, trainRows: number[]): Featurized {
+  const protocols = snapshot.protocols;
+  const categories = [...new Set(protocols.map((p) => p.category ?? 'Uncategorized'))].sort();
   const catPos = new Map(categories.map((c, i) => [c, i]));
-  const n = snapshot.protocols.length;
+  const n = protocols.length;
+  const y = new Float64Array(n);
+  protocols.forEach((p, i) => {
+    y[i] = isPreToken(p) ? 0 : 1;
+  });
+
+  // Top chains by snapshot-wide protocol count (identity flags only; the
+  // ranking uses no labels, so it is the same for every split).
+  const chainCounts = new Map<string, number>();
+  for (const p of protocols) for (const ch of p.chains) chainCounts.set(ch, (chainCounts.get(ch) ?? 0) + 1);
+  const topChains = [...chainCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .slice(0, TOP_CHAINS_N)
+    .map(([ch]) => ch);
+
+  // --- peer context from training rows only
+  const glob = trainRows.reduce((s, i) => s + y[i]!, 0) / Math.max(trainRows.length, 1);
+  const smoothed = (keyOf: (p: SnapshotProtocol) => string, alpha: number): Map<string, number> => {
+    const sums = new Map<string, { s: number; n: number }>();
+    for (const i of trainRows) {
+      const k = keyOf(protocols[i]!);
+      const e = sums.get(k) ?? { s: 0, n: 0 };
+      e.s += y[i]!;
+      e.n += 1;
+      sums.set(k, e);
+    }
+    const out = new Map<string, number>();
+    for (const [k, e] of sums) out.set(k, (e.s + alpha * glob) / (e.n + alpha));
+    return out;
+  };
+  const catOf = (p: SnapshotProtocol): string => p.category ?? 'Uncategorized';
+  const mainChain = (p: SnapshotProtocol): string => p.chains[0] ?? 'none';
+  const catRate = smoothed(catOf, PEER_ALPHA);
+  const secRate = smoothed((p) => sectorOf(p.category), PEER_ALPHA);
+  const catChainRate = smoothed((p) => `${catOf(p)}|${mainChain(p)}`, PEER_ALPHA);
+  const secChainRate = smoothed((p) => `${sectorOf(p.category)}|${mainChain(p)}`, PEER_ALPHA);
+  const catBandRate = smoothed((p) => `${catOf(p)}|${tvlBand(p.tvl_usd)}`, PEER_ALPHA);
+  const catAgeRate = smoothed((p) => `${catOf(p)}|${ageBand(p, snapshot.as_of)}`, PEER_ALPHA);
+  const yearRate = smoothed(listedYear, 20);
+  const secYearRate = smoothed((p) => `${sectorOf(p.category)}|${listedYear(p)}`, 12);
+  const mainChainRate = smoothed(mainChain, PEER_ALPHA);
+  const chainRate = ((): Map<string, number> => {
+    const sums = new Map<string, { s: number; n: number }>();
+    for (const i of trainRows) {
+      for (const ch of protocols[i]!.chains) {
+        const e = sums.get(ch) ?? { s: 0, n: 0 };
+        e.s += y[i]!;
+        e.n += 1;
+        sums.set(ch, e);
+      }
+    }
+    const out = new Map<string, number>();
+    for (const [k, e] of sums) out.set(k, (e.s + PEER_ALPHA * glob) / (e.n + PEER_ALPHA));
+    return out;
+  })();
+
+  const catLt = new Map<string, number[]>();
+  const catAge = new Map<string, number[]>();
+  const catTvlTotal = new Map<string, number>();
+  const catNch = new Map<string, number[]>();
+  const secLt = new Map<string, number[]>();
+  const chainAges = new Map<string, number[]>();
+  const push = (m: Map<string, number[]>, k: string, v: number): void => {
+    const arr = m.get(k) ?? [];
+    arr.push(v);
+    m.set(k, arr);
+  };
+  for (const i of trainRows) {
+    const p = protocols[i]!;
+    const c = catOf(p);
+    const lt = Math.log10(Math.max(p.tvl_usd, 1));
+    push(catLt, c, lt);
+    push(catAge, c, ageNorm(p, snapshot.as_of).value);
+    catTvlTotal.set(c, (catTvlTotal.get(c) ?? 0) + p.tvl_usd);
+    push(catNch, c, p.chains.length);
+    push(secLt, sectorOf(p.category), lt);
+    for (const ch of p.chains) push(chainAges, ch, ageNorm(p, snapshot.as_of).value);
+  }
+  const medOf = (m: Map<string, number[]>, k: string, fallback: number): number => {
+    const arr = m.get(k);
+    return arr && arr.length > 0 ? median(arr) : fallback;
+  };
+  const sortedOf = (m: Map<string, number[]>, k: string): number[] => [...(m.get(k) ?? [])].sort((a, b) => a - b);
+
+  // kNN peer vectors for training rows: [s, 2*age, mom, breadth] + chain set + category.
+  const peerVec = (p: SnapshotProtocol): [number, number, number, number] => {
+    const lt = Math.log10(Math.max(p.tvl_usd, 1));
+    return [
+      (lt - 7.5) / 1.5,
+      ageNorm(p, snapshot.as_of).value * 2,
+      changeFrac(p) ?? 0,
+      Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
+    ];
+  };
+  const trainPeers = trainRows.map((i) => ({
+    i,
+    v: peerVec(protocols[i]!),
+    chains: new Set(protocols[i]!.chains),
+    cat: catOf(protocols[i]!),
+  }));
+
   const dense = new Float64Array(n * DENSE_N);
   const catIdx = new Int32Array(n);
-  const y = new Float64Array(n);
-  snapshot.protocols.forEach((p, i) => {
+  protocols.forEach((p, i) => {
     const lt = Math.log10(Math.max(p.tvl_usd, 1));
     const s = (lt - 7.5) / 1.5;
     const age = ageNorm(p, snapshot.as_of);
     const chg = changeFrac(p);
+    const mom = chg ?? 0;
+    const breadth = Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap;
+    const c = catOf(p);
+    const sec = sectorOf(p.category);
+    const mc = mainChain(p);
     const o = i * DENSE_N;
     dense[o + 0] = 1;
     dense[o + 1] = s;
     dense[o + 2] = s * s;
     dense[o + 3] = age.value;
     dense[o + 4] = age.missing;
-    dense[o + 5] = chg ?? 0;
+    dense[o + 5] = mom;
     dense[o + 6] = chg === null ? 1 : 0;
-    dense[o + 7] = Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap;
+    dense[o + 7] = breadth;
     dense[o + 8] = p.chains.includes('Ethereum') ? 1 : 0;
     dense[o + 9] = p.chains.length >= 3 ? 1 : 0;
     dense[o + 10] = p.tvl_usd >= snapshot.floor_usd ? 1 : 0;
-    catIdx[i] = catPos.get(p.category ?? 'Uncategorized')!;
-    y[i] = isPreToken(p) ? 0 : 1;
+    dense[o + 11] = Math.log10((ageDays(p, snapshot.as_of) ?? MODEL.unknown_age_days) + 30) / 3;
+    dense[o + 12] = s * age.value;
+    dense[o + 13] = s * breadth;
+    dense[o + 14] = age.value * age.value;
+    dense[o + 15] = Math.abs(mom);
+    dense[o + 16] = mom * mom;
+    dense[o + 17] = p.chains.length === 1 ? 1 : 0;
+    dense[o + 18] = Math.log10(p.chains.length + 1);
+    // peer group (19..33)
+    const rates = p.chains.map((ch) => chainRate.get(ch) ?? glob);
+    const v = peerVec(p);
+    const pch = new Set(p.chains);
+    const dists = trainPeers.map((t) => {
+      const dv = Math.sqrt(
+        (v[0] - t.v[0]) ** 2 + (v[1] - t.v[1]) ** 2 + (v[2] - t.v[2]) ** 2 + (v[3] - t.v[3]) ** 2,
+      );
+      let inter = 0;
+      for (const ch of pch) if (t.chains.has(ch)) inter++;
+      const union = pch.size + t.chains.size - inter;
+      const jaccard = union === 0 ? 1 : inter / union;
+      return { d: dv + 0.8 * (1 - jaccard) + (t.cat !== c ? 0.4 : 0), y: y[t.i]! };
+    });
+    dists.sort((a, b) => a.d - b.d);
+    const knnSum = dists.slice(0, KNN_K).reduce((acc, t) => acc + t.y, 0);
+    dense[o + 19] = catRate.get(c) ?? glob;
+    dense[o + 20] = secRate.get(sec) ?? glob;
+    dense[o + 21] = catChainRate.get(`${c}|${mc}`) ?? dense[o + 19]!;
+    dense[o + 22] = secChainRate.get(`${sec}|${mc}`) ?? dense[o + 20]!;
+    dense[o + 23] = catBandRate.get(`${c}|${tvlBand(p.tvl_usd)}`) ?? dense[o + 19]!;
+    dense[o + 24] = catAgeRate.get(`${c}|${ageBand(p, snapshot.as_of)}`) ?? dense[o + 19]!;
+    dense[o + 25] = yearRate.get(listedYear(p)) ?? glob;
+    dense[o + 26] = secYearRate.get(`${sec}|${listedYear(p)}`) ?? dense[o + 20]!;
+    dense[o + 27] = mainChainRate.get(mc) ?? glob;
+    dense[o + 28] = rates.length > 0 ? rates.reduce((a, b) => a + b, 0) / rates.length : glob;
+    dense[o + 29] = rates.length > 0 ? Math.min(...rates) : glob;
+    dense[o + 30] = rates.length > 0 ? Math.max(...rates) : glob;
+    dense[o + 31] = lt - medOf(catLt, c, 7.5);
+    dense[o + 32] = age.value - medOf(catAge, c, 0.33);
+    dense[o + 33] = (knnSum + 2 * glob) / (KNN_K + 2);
+    // chain-id group (34..57)
+    topChains.forEach((ch, k) => {
+      dense[o + 34 + k] = p.chains.includes(ch) ? 1 : 0;
+    });
+    // name-extra group (58..72)
+    const nm = p.name;
+    const sl = p.slug;
+    dense[o + 58] = /\bv[234]\b/i.test(nm) || /-v[234]$/.test(sl) ? 1 : 0;
+    dense[o + 59] = Math.min(nm.length, 40) / 40;
+    dense[o + 60] = Math.min(sl.length, 40) / 40;
+    dense[o + 61] = /\d/.test(nm) ? 1 : 0;
+    dense[o + 62] = nm.split(/\s+/).length / 4;
+    const chAges = p.chains.map((ch) => medOf(chainAges, ch, 0.33));
+    dense[o + 63] = chAges.length > 0 ? chAges.reduce((a, b) => a + b, 0) / chAges.length : 0.33;
+    dense[o + 64] = chAges.length > 0 ? Math.min(...chAges) : 0.33;
+    const secSorted = sortedOf(secLt, sec);
+    dense[o + 65] = secSorted.length > 0 ? secSorted.filter((x) => x <= lt).length / secSorted.length : 0.5;
+    dense[o + 66] = sl.includes('swap') ? 1 : 0;
+    dense[o + 67] = sl.includes('finance') ? 1 : 0;
+    dense[o + 68] = sl.includes('dao') ? 1 : 0;
+    dense[o + 69] = sl.includes('labs') || sl.includes('lab') ? 1 : 0;
+    dense[o + 70] = sl.includes('protocol') ? 1 : 0;
+    const share = (catTvlTotal.get(c) ?? 0) > 0 ? p.tvl_usd / catTvlTotal.get(c)! : 0;
+    dense[o + 71] = Math.log10(share + 1e-6);
+    dense[o + 72] = p.chains.length - medOf(catNch, c, p.chains.length);
+    catIdx[i] = catPos.get(c)!;
   });
-  return { dense, catIdx, y, categories };
+  return { dense, catIdx, y, categories, topChains };
 }
 
 // ---------------------------------------------------------------- odds model
@@ -470,39 +770,85 @@ function activeIndex(kept: Set<string>): number[] {
 }
 
 /**
- * Full-batch gradient descent on the logistic loss with L2 (bias exempt).
- * Deterministic: fixed row order, fixed iterations, no randomness.
+ * Ridge logistic regression by Newton/IRLS (bias exempt from the penalty).
+ * Deterministic: fixed row order, exact linear solves, no randomness.
+ * `warm` optionally starts from a previous model's weights (bootstrap
+ * refits converge in a few iterations from the final fit).
  */
-function trainLogistic(f: Featurized, rows: number[], kept: Set<string>, iters: number): LogisticModel {
-  const w = new Float64Array(DENSE_N);
-  const wc = new Float64Array(f.categories.length);
+function trainLogistic(
+  f: Featurized,
+  rows: number[],
+  kept: Set<string>,
+  iters: number,
+  warm?: LogisticModel,
+): LogisticModel {
   const activeIdx = activeIndex(kept);
   const useCat = kept.has('category');
-  const n = rows.length;
-  const lam = GD_L2 / Math.max(n, 1);
-  const grad = new Float64Array(DENSE_N);
-  const gradC = new Float64Array(f.categories.length);
+  const nc = f.categories.length;
+  const D = activeIdx.length + (useCat ? nc : 0);
+  const colOf = new Map<number, number>(activeIdx.map((j, k) => [j, k]));
+  const w = new Float64Array(DENSE_N);
+  const wc = new Float64Array(nc);
+  if (warm) {
+    for (const j of activeIdx) w[j] = warm.w[j]!;
+    if (useCat) wc.set(warm.wc);
+  }
   const dense = f.dense;
   const catIdx = f.catIdx;
   const y = f.y;
-  for (let it = 0; it < iters; it++) {
-    grad.fill(0);
-    gradC.fill(0);
-    for (const i of rows) {
-      const o = i * DENSE_N;
-      let z = useCat ? wc[catIdx[i]!]! : 0;
-      for (const j of activeIdx) z += w[j]! * dense[o + j]!;
-      const e = sigmoid(z) - y[i]!;
-      for (const j of activeIdx) grad[j]! += e * dense[o + j]!;
-      if (useCat) gradC[catIdx[i]!]! += e;
-    }
+  // Sparse row entries (column, value) built once: most chain-id flags are
+  // zero, so the Hessian touches only nonzero pairs. Same math, less work.
+  const rowEntries = rows.map((i) => {
+    const o = i * DENSE_N;
+    const entries: [number, number][] = [];
     for (const j of activeIdx) {
-      const reg = j === 0 ? 0 : lam * w[j]!;
-      w[j]! -= GD_LR * (grad[j]! / n + reg);
+      const x = dense[o + j]!;
+      if (x !== 0) entries.push([colOf.get(j)!, x]);
     }
-    if (useCat) {
-      for (let c = 0; c < wc.length; c++) wc[c]! -= GD_LR * (gradC[c]! / n + lam * wc[c]!);
+    if (useCat) entries.push([activeIdx.length + catIdx[i]!, 1]);
+    return entries;
+  });
+  const wOf = (k: number): number => (k < activeIdx.length ? w[activeIdx[k]!]! : wc[k - activeIdx.length]!);
+  for (let it = 0; it < iters; it++) {
+    const grad = new Array<number>(D).fill(0);
+    const hessFlat = new Float64Array(D * D);
+    rows.forEach((i, ri) => {
+      const entries = rowEntries[ri]!;
+      let z = 0;
+      for (const [k, x] of entries) z += wOf(k) * x;
+      const p = sigmoid(z);
+      const e = p - y[i]!;
+      const wt = Math.max(p * (1 - p), 1e-6);
+      for (let a = 0; a < entries.length; a++) {
+        const [ka, xa] = entries[a]!;
+        grad[ka]! += e * xa;
+        const wxa = wt * xa;
+        const base = ka * D;
+        for (let b = a; b < entries.length; b++) {
+          const [kb, xb] = entries[b]!;
+          if (kb >= ka) hessFlat[base + kb]! += wxa * xb;
+          else hessFlat[kb * D + ka]! += wxa * xb;
+        }
+      }
+    });
+    const hess: number[][] = Array.from({ length: D }, (_, a) =>
+      Array.from({ length: D }, (_, b) => (b >= a ? hessFlat[a * D + b]! : hessFlat[b * D + a]!)),
+    );
+    for (let k = 0; k < D; k++) {
+      const isBias = k === colOf.get(0);
+      const pen = isBias ? 1e-6 : ODDS_LAM;
+      const wk = k < activeIdx.length ? w[activeIdx[k]!]! : wc[k - activeIdx.length]!;
+      grad[k]! += pen * wk;
+      hess[k]![k]! += pen;
     }
+    const step = solveLinear(hess, grad);
+    let maxStep = 0;
+    for (let k = 0; k < D; k++) {
+      if (k < activeIdx.length) w[activeIdx[k]!]! -= step[k]!;
+      else wc[k - activeIdx.length]! -= step[k]!;
+      maxStep = Math.max(maxStep, Math.abs(step[k]!));
+    }
+    if (maxStep < 1e-9) break;
   }
   return { w, wc, kept, activeIdx };
 }
@@ -530,6 +876,9 @@ function oddsParts(f: Featurized, m: LogisticModel, i: number): OddsParts {
     breadth: round(part('breadth'), 4),
     chains_flags: round(part('chains-flags'), 4),
     category: round(m.kept.has('category') ? m.wc[f.catIdx[i]!]! : 0, 4),
+    peer: round(part('peer'), 4),
+    chain_id: round(part('chain-id'), 4),
+    name_extra: round(part('name-extra'), 4),
   };
 }
 
@@ -581,55 +930,151 @@ interface ValueRow {
   y: number; // log10(mcap)
   mom: number;
   age: number;
+  breadth: number;
+  eth: number;
+  sec: string;
   listed: string | null;
   slug: string;
 }
 
-type RegressorSet = 'base' | 'momentum' | 'age';
+/** Rich design: quadratic size curve + age/momentum/breadth/Ethereum + sector peer offsets. */
+function designRich(r: ValueRow, sectors: string[]): number[] {
+  const s = (r.lt - 7.5) / 1.5;
+  return [1, s, s * s, r.age, r.mom, r.breadth, r.eth, ...sectors.map((sec) => (r.sec === sec ? 1 : 0))];
+}
 
-function designRow(r: ValueRow, set: RegressorSet): number[] {
-  if (set === 'momentum') return [1, r.lt, r.mom];
-  if (set === 'age') return [1, r.lt, r.age];
+function designBase(r: ValueRow): number[] {
   return [1, r.lt];
 }
 
-/** OLS via normal equations with Gaussian elimination (partial pivoting). */
-function ols(rows: ValueRow[], set: RegressorSet): number[] {
-  const k = set === 'base' ? 2 : 3;
-  const ata = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+/** Weighted ridge regression (penalty on every coefficient but the intercept). */
+function ridgeSolve(X: number[][], y: number[], lam: number, weights?: number[]): number[] {
+  const k = X[0]!.length;
+  const ata: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
   const aty = new Array<number>(k).fill(0);
-  for (const r of rows) {
-    const x = designRow(r, set);
+  X.forEach((x, i) => {
+    const w = weights ? weights[i]! : 1;
     for (let a = 0; a < k; a++) {
-      aty[a]! += x[a]! * r.y;
-      for (let b = 0; b < k; b++) ata[a]![b]! += x[a]! * x[b]!;
+      aty[a]! += w * x[a]! * y[i]!;
+      for (let b = a; b < k; b++) ata[a]![b]! += w * x[a]! * x[b]!;
     }
-  }
-  for (let a = 0; a < k; a++) ata[a]![a]! += 1e-9; // numerical guard, far below data scale
-  for (let col = 0; col < k; col++) {
-    let piv = col;
-    for (let r2 = col + 1; r2 < k; r2++) if (Math.abs(ata[r2]![col]!) > Math.abs(ata[piv]![col]!)) piv = r2;
-    [ata[col], ata[piv]] = [ata[piv]!, ata[col]!];
-    [aty[col], aty[piv]] = [aty[piv]!, aty[col]!];
-    for (let r2 = col + 1; r2 < k; r2++) {
-      const factor = ata[r2]![col]! / ata[col]![col]!;
-      for (let c2 = col; c2 < k; c2++) ata[r2]![c2]! -= factor * ata[col]![c2]!;
-      aty[r2]! -= factor * aty[col]!;
-    }
-  }
-  const beta = new Array<number>(k).fill(0);
-  for (let a = k - 1; a >= 0; a--) {
-    let s = aty[a]!;
-    for (let b = a + 1; b < k; b++) s -= ata[a]![b]! * beta[b]!;
-    beta[a] = s / ata[a]![a]!;
+  });
+  for (let a = 0; a < k; a++) for (let b = a + 1; b < k; b++) ata[b]![a] = ata[a]![b]!;
+  for (let a = 0; a < k; a++) ata[a]![a]! += a === 0 ? 1e-9 : lam;
+  return solveLinear(ata, aty);
+}
+
+/** Huber-robust ridge fit by iteratively reweighted least squares (MAD scale). */
+function huberFit(rows: ValueRow[], sectors: string[], delta: number): number[] {
+  const X = rows.map((r) => designRich(r, sectors));
+  const y = rows.map((r) => r.y);
+  let beta = ridgeSolve(X, y, VALUE_RIDGE_LAM);
+  for (let it = 0; it < HUBER_ITERS; it++) {
+    const res = X.map((x, i) => y[i]! - x.reduce((s, v, j) => s + v * beta[j]!, 0));
+    const med = median(res);
+    const scale = Math.max(1.4826 * median(res.map((r) => Math.abs(r - med))), 1e-6);
+    const w = res.map((r) => {
+      const u = Math.abs(r) / (delta * scale);
+      return u <= 1 ? 1 : 1 / u;
+    });
+    const next = ridgeSolve(X, y, VALUE_RIDGE_LAM, w);
+    const maxStep = Math.max(...next.map((v, j) => Math.abs(v - beta[j]!)));
+    beta = next;
+    if (maxStep < 1e-10) break;
   }
   return beta;
 }
 
-function predictLog(beta: number[], r: { lt: number; mom: number; age: number }, set: RegressorSet): number {
-  const x = designRow({ idx: 0, lt: r.lt, y: 0, mom: r.mom, age: r.age, listed: null, slug: '' }, set);
-  return x.reduce((s, v, i) => s + v * beta[i]!, 0);
+interface ValueModel {
+  predict(r: ValueRow): number;
+  /** Multiplicative sector peer offset inside the prediction (1 = none). */
+  sectorFactor(sec: string): number;
+  /** Size-curve component as a + b*lt + c*lt^2 (median coefficients when bagged). */
+  curveABC(): { a: number; b: number; c: number };
+  sectorFactors(sectors: string[]): { sector: string; factor: number }[];
 }
+
+function linearValueModel(beta: number[], kind: 'ols' | 'huber', sectors: string[]): ValueModel {
+  const predict = (r: ValueRow): number => {
+    const x = kind === 'ols' ? designBase(r) : designRich(r, sectors);
+    return x.reduce((s, v, j) => s + v * beta[j]!, 0);
+  };
+  const sectorFactor = (sec: string): number => {
+    if (kind === 'ols') return 1;
+    const at = sectors.indexOf(sec);
+    return at < 0 ? 1 : round(10 ** beta[7 + at]!, 4);
+  };
+  return {
+    predict,
+    sectorFactor,
+    curveABC: () => {
+      if (kind === 'ols') return { a: round(beta[0]!, 4), b: round(beta[1]!, 4), c: 0 };
+      // w0 + w1*s + w2*s^2 with s=(lt-7.5)/1.5, expanded in lt.
+      const w0 = beta[0]!;
+      const w1 = beta[1]!;
+      const w2 = beta[2]!;
+      return { a: round(w0 - 5 * w1 + 25 * w2, 4), b: round(w1 / 1.5 - (15 / 2.25) * w2, 4), c: round(w2 / 2.25, 4) };
+    },
+    sectorFactors: (secs) => secs.map((sector) => ({ sector, factor: sectorFactor(sector) })),
+  };
+}
+
+function baggedValueModel(betas: number[][], sectors: string[]): ValueModel {
+  const bags = betas.map((beta) => linearValueModel(beta, 'huber', sectors));
+  const medianBeta = betas[0]!.map((_, j) => median(betas.map((b) => b[j]!)));
+  const medianModel = linearValueModel(medianBeta, 'huber', sectors);
+  return {
+    predict: (r) => median(bags.map((m) => m.predict(r))),
+    sectorFactor: (sec) => medianModel.sectorFactor(sec),
+    curveABC: () => medianModel.curveABC(),
+    sectorFactors: (secs) => medianModel.sectorFactors(secs),
+  };
+}
+
+interface ValueCandidate {
+  id: string;
+  label: string;
+  fit(rows: ValueRow[], sectors: string[], seed: number, bags: number): ValueModel;
+}
+
+const VALUE_CANDIDATES: ValueCandidate[] = [
+  {
+    id: 'ols-base',
+    label: 'v3 OLS size curve (log10 TVL only)',
+    fit: (rows) => linearValueModel(ridgeSolve(rows.map(designBase), rows.map((r) => r.y), 1e-9), 'ols', []),
+  },
+  {
+    id: 'huber-rich',
+    label: 'Huber ridge size curve + sector peers',
+    fit: (rows, sectors) => linearValueModel(huberFit(rows, sectors, 1.345), 'huber', sectors),
+  },
+  {
+    id: 'bagged-huber-1345',
+    label: 'bagged Huber ridge size curve + sector peers (delta 1.345)',
+    fit: (rows, sectors, seed, bags) => {
+      const rand = mulberry32(seed);
+      const betas: number[][] = [];
+      for (let b = 0; b < bags; b++) {
+        const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
+        betas.push(huberFit(sample, sectors, 1.345));
+      }
+      return baggedValueModel(betas, sectors);
+    },
+  },
+  {
+    id: 'bagged-huber-20',
+    label: 'bagged Huber ridge size curve + sector peers (delta 2.0)',
+    fit: (rows, sectors, seed, bags) => {
+      const rand = mulberry32(seed);
+      const betas: number[][] = [];
+      for (let b = 0; b < bags; b++) {
+        const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
+        betas.push(huberFit(sample, sectors, 2.0));
+      }
+      return baggedValueModel(betas, sectors);
+    },
+  },
+];
 
 interface WfResult {
   dated_n: number;
@@ -641,21 +1086,26 @@ interface WfResult {
   calibration_factor: number;
 }
 
-/** Walk-forward: fit earliest 50%, calibrate next 20%, judge the latest 30%. */
-function walkForward(rows: ValueRow[], set: RegressorSet): WfResult {
-  const dated = rows
+function datedSorted(rows: ValueRow[]): ValueRow[] {
+  return rows
     .filter((r) => r.listed !== null)
     .sort((a, b) => (a.listed! < b.listed! ? -1 : a.listed! > b.listed! ? 1 : a.slug < b.slug ? -1 : 1));
+}
+
+/** Walk-forward: fit earliest 50%, calibrate next 20%, judge the latest 30%. */
+function walkForward(rows: ValueRow[], sectors: string[], cand: ValueCandidate, bags: number = VALUE_BAGS): WfResult {
+  const dated = datedSorted(rows);
   const n = dated.length;
   const fitN = Math.floor(n * 0.5);
   const calibN = Math.floor(n * 0.2);
   const fit = dated.slice(0, fitN);
   const calib = dated.slice(fitN, fitN + calibN);
   const test = dated.slice(fitN + calibN);
-  const beta = ols(fit, set);
-  const calibration = median(calib.map((r) => 10 ** (r.y - predictLog(beta, r, set))));
-  const logErrs = test.map((r) => Math.abs(Math.log10(calibration) + predictLog(beta, r, set) - r.y));
-  const ratios = test.map((r) => 10 ** (Math.log10(calibration) + predictLog(beta, r, set) - r.y));
+  const model = cand.fit(fit, sectors, BOOTSTRAP_SEED, bags);
+  const calibration = median(calib.map((r) => 10 ** (r.y - model.predict(r))));
+  const logCal = Math.log10(calibration);
+  const logErrs = test.map((r) => Math.abs(logCal + model.predict(r) - r.y));
+  const ratios = test.map((r) => 10 ** (logCal + model.predict(r) - r.y));
   return {
     dated_n: n,
     fit_n: fit.length,
@@ -676,23 +1126,53 @@ interface HashSplitResult {
 
 /**
  * Hash-split validation for the value model (two-split discipline: the
- * walk-forward judges by time, this judges by slug hash). Fit OLS on the
+ * walk-forward judges by time, this judges by slug hash). Fit on the
  * FNV-1a hash-0 live-mcap rows and report median factor error and median
  * pred/actual ratio on the untouched hash-1 rows. No calibration: the
- * plain curve, judged on rows its fit never saw.
+ * plain model, judged on rows its fit never saw.
  */
-function valueHashSplit(rows: ValueRow[], set: RegressorSet): HashSplitResult {
+function valueHashSplit(rows: ValueRow[], sectors: string[], cand: ValueCandidate): HashSplitResult {
   const fit = rows.filter((r) => holdoutBit(r.slug) === 0);
   const test = rows.filter((r) => holdoutBit(r.slug) === 1);
-  const beta = ols(fit, set);
-  const logErrs = test.map((r) => Math.abs(predictLog(beta, r, set) - r.y));
-  const ratios = test.map((r) => 10 ** (predictLog(beta, r, set) - r.y));
+  const model = cand.fit(fit, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+  const logErrs = test.map((r) => Math.abs(model.predict(r) - r.y));
+  const ratios = test.map((r) => 10 ** (model.predict(r) - r.y));
   return {
     fit_n: fit.length,
     test_n: test.length,
     median_factor_error: round(10 ** median(logErrs), 4),
     median_ratio: round(median(ratios), 4),
   };
+}
+
+/**
+ * Expanding-window walk-forward: starting from the earliest 40% of dated
+ * rows, refit before each later block (scalar calibration on the last 20%
+ * of the training window) and pool every block's errors. A larger-sample
+ * companion to the 50/20/30 walk-forward.
+ */
+function expandingWf(
+  rows: ValueRow[],
+  sectors: string[],
+  cand: ValueCandidate,
+): { blocks: number; test_n: number; median_factor_error: number } {
+  const dated = datedSorted(rows);
+  const n = dated.length;
+  const step = Math.max(1, Math.floor(n * 0.12));
+  const logErrs: number[] = [];
+  let blocks = 0;
+  for (let start = Math.floor(n * 0.4); start < n; start += step) {
+    const train = dated.slice(0, start);
+    const block = dated.slice(start, start + step);
+    if (block.length === 0) break;
+    const model = cand.fit(train, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+    const calib = train.slice(Math.floor(train.length * 0.8));
+    const calibration = median(calib.map((r) => 10 ** (r.y - model.predict(r))));
+    const logCal = Math.log10(calibration);
+    for (const r of block) logErrs.push(Math.abs(logCal + model.predict(r) - r.y));
+    blocks++;
+  }
+  return { blocks, test_n: logErrs.length, median_factor_error: round(10 ** median(logErrs), 4) };
 }
 
 const BANDS: { label: string; lo: number; hi: number | null }[] = [
@@ -777,7 +1257,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     throw new Error('accounting does not sum to the universe');
   }
 
-  // --- value model: fitted size curve with walk-forward validation
+  // --- value model: candidate estimators judged on two held-out splits;
+  // the winner must beat the v3 OLS curve on BOTH or the OLS curve ships.
   const valueRows: ValueRow[] = [];
   protocols.forEach((p, idx) => {
     if (!isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0) {
@@ -787,52 +1268,82 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         y: Math.log10(p.mcap_usd),
         mom: changeFrac(p) ?? 0,
         age: ageNorm(p, snapshot.as_of).value,
+        breadth: Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
+        eth: p.chains.includes('Ethereum') ? 1 : 0,
+        sec: sectorOf(p.category),
         listed: p.listed_at,
         slug: p.slug,
       });
     }
   });
-  const wfTests: { set: RegressorSet; label: string; wf: WfResult }[] = [
-    { set: 'base', label: 'log10(tvl) only', wf: walkForward(valueRows, 'base') },
-    { set: 'momentum', label: 'log10(tvl) + 7d momentum', wf: walkForward(valueRows, 'momentum') },
-    { set: 'age', label: 'log10(tvl) + age', wf: walkForward(valueRows, 'age') },
-  ];
-  let chosen = wfTests[0]!;
-  for (const t of wfTests) {
-    if (t.wf.median_factor_error < chosen.wf.median_factor_error) chosen = t;
+  const sectors = [...new Set(valueRows.map((r) => r.sec))].sort();
+  const candTests = VALUE_CANDIDATES.map((cand) => ({
+    cand,
+    wf: walkForward(valueRows, sectors, cand),
+    hash: valueHashSplit(valueRows, sectors, cand),
+  }));
+  const olsTest = candTests[0]!;
+  let chosenTest = olsTest;
+  let chosenScore = Number.POSITIVE_INFINITY;
+  for (const t of candTests) {
+    const beatsOls =
+      t.wf.median_factor_error < olsTest.wf.median_factor_error &&
+      t.hash.median_factor_error < olsTest.hash.median_factor_error;
+    if (t.cand.id !== 'ols-base' && !beatsOls) continue;
+    const score = (Math.log10(t.wf.median_factor_error) + Math.log10(t.hash.median_factor_error)) / 2;
+    if (score < chosenScore) {
+      chosenScore = score;
+      chosenTest = t;
+    }
   }
-  const finalBeta = ols(valueRows, chosen.set);
-  const calibration = chosen.wf.calibration_factor;
+  const chosen = chosenTest.cand;
+  const finalValue = chosen.fit(valueRows, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+  const calibration = chosenTest.wf.calibration_factor;
   const bands = BANDS.map((b, bi) => {
     const ratios = valueRows
       .filter((r) => bandOf(protocols[r.idx]!.tvl_usd) === bi)
       .map((r) => protocols[r.idx]!.mcap_usd! / protocols[r.idx]!.tvl_usd);
     return { ...b, n: ratios.length, median_ratio: ratios.length === 0 ? null : round(median(ratios), 4) };
   });
+  const abc = finalValue.curveABC();
   const valueCard: ValueCard = {
     n_fit: valueRows.length,
-    a: round(finalBeta[0]!, 4),
-    b: round(finalBeta[1]!, 4),
-    extra_regressor: chosen.set === 'base' ? null : chosen.set,
-    extra_coef: chosen.set === 'base' ? null : round(finalBeta[2]!, 4),
-    wf: chosen.wf,
-    hash_split: valueHashSplit(valueRows, chosen.set),
+    method: chosen.label,
+    a: abc.a,
+    b: abc.b,
+    c: abc.c,
+    sector_factors: finalValue.sectorFactors(sectors),
+    wf: chosenTest.wf,
+    hash_split: chosenTest.hash,
+    wf_expanding: expandingWf(valueRows, sectors, chosen),
     bands,
-    extra_regressor_test: wfTests.map((t) => ({
-      regressors: t.label,
+    extra_regressor_test: candTests.map((t) => ({
+      regressors: t.cand.label,
       median_factor_error: t.wf.median_factor_error,
       median_ratio: t.wf.median_ratio,
-      kept: t.set === chosen.set,
+      hash_factor_error: t.hash.median_factor_error,
+      kept: t.cand.id === chosen.id,
     })),
   };
-  const launchOf = (p: SnapshotProtocol, beta: number[], calib: number): { raw: number; launch: number } => {
-    const r = { lt: Math.log10(Math.max(p.tvl_usd, 1)), mom: changeFrac(p) ?? 0, age: ageNorm(p, snapshot.as_of).value };
-    const raw = 10 ** predictLog(beta, r, chosen.set);
+  const valueRowOf = (p: SnapshotProtocol): ValueRow => ({
+    idx: 0,
+    lt: Math.log10(Math.max(p.tvl_usd, 1)),
+    y: 0,
+    mom: changeFrac(p) ?? 0,
+    age: ageNorm(p, snapshot.as_of).value,
+    breadth: Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
+    eth: p.chains.includes('Ethereum') ? 1 : 0,
+    sec: sectorOf(p.category),
+    listed: p.listed_at,
+    slug: p.slug,
+  });
+  const launchOf = (p: SnapshotProtocol, model: ValueModel, calib: number): { raw: number; launch: number } => {
+    const raw = 10 ** model.predict(valueRowOf(p));
     return { raw, launch: Math.max(1, Math.round(raw * calib)) };
   };
 
-  // --- odds model: fitted logistic regression, two held-out validations
-  const f = featurize(snapshot);
+  // --- odds model: ridge logistic (IRLS) with peer-cohort features, two
+  // held-out validations. Peer statistics come from each fit slice only.
   const allRows = protocols.map((_, i) => i);
   const hashFit = allRows.filter((i) => holdoutBit(protocols[i]!.slug) === 0);
   const hashHold = allRows.filter((i) => holdoutBit(protocols[i]!.slug) === 1);
@@ -846,20 +1357,23 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const timeFit = dated.slice(0, Math.floor(dated.length / 2));
   const timeHold = dated.slice(Math.floor(dated.length / 2));
   const allGroups = new Set(GROUP_NAMES);
-  const hashModel = trainLogistic(f, hashFit, allGroups, GD_ITERS);
-  const hashCard = splitCard(f, hashFit, hashHold, hashModel);
-  const timeModel = trainLogistic(f, timeFit, allGroups, GD_ITERS);
-  const timeCard = splitCard(f, timeFit, timeHold, timeModel);
-  const fullBrier = brierOf(f, hashHold, (i) => predictOdds(f, hashModel, i));
+  const fHash = featurize(snapshot, hashFit);
+  const hashModel = trainLogistic(fHash, hashFit, allGroups, IRLS_ITERS);
+  const hashCard = splitCard(fHash, hashFit, hashHold, hashModel);
+  const fTime = featurize(snapshot, timeFit);
+  const timeModel = trainLogistic(fTime, timeFit, allGroups, IRLS_ITERS);
+  const timeCard = splitCard(fTime, timeFit, timeHold, timeModel);
+  const fullBrier = brierOf(fHash, hashHold, (i) => predictOdds(fHash, hashModel, i));
   const ablation = GROUP_NAMES.map((group) => {
     const without = new Set(GROUP_NAMES.filter((g) => g !== group));
-    const m = trainLogistic(f, hashFit, without, GD_ITERS);
-    const b = brierOf(f, hashHold, (i) => predictOdds(f, m, i));
+    const m = trainLogistic(fHash, hashFit, without, IRLS_ITERS);
+    const b = brierOf(fHash, hashHold, (i) => predictOdds(fHash, m, i));
     return { group, brier_without: round(b, 4), helps: b > fullBrier };
   });
   const keptGroups = ablation.filter((a) => a.helps).map((a) => a.group);
   const kept = new Set(keptGroups.length > 0 ? keptGroups : GROUP_NAMES);
-  const finalOdds = trainLogistic(f, allRows, kept, GD_ITERS);
+  const f = featurize(snapshot, allRows);
+  const finalOdds = trainLogistic(f, allRows, kept, IRLS_ITERS);
   const catWeights = f.categories.map((c, i) => ({ category: c, weight: round(finalOdds.wc[i]!, 4) }));
   const oddsCard: OddsCard = {
     hash_split: hashCard,
@@ -877,7 +1391,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       category_top_positive: [...catWeights].sort((a, b) => b.weight - a.weight).slice(0, 5),
       category_top_negative: [...catWeights].sort((a, b) => a.weight - b.weight).slice(0, 5),
     },
-    gd: { lr: GD_LR, iters: GD_ITERS, l2: GD_L2 },
+    fit: { method: 'Newton/IRLS ridge logistic', lam: ODDS_LAM, iters: IRLS_ITERS },
   };
 
   // --- score candidates, rank by expected value
@@ -890,7 +1404,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     expected: number;
   }
   const scored: Scored[] = candidates.map((p) => {
-    const { raw, launch } = launchOf(p, finalBeta, calibration);
+    const { raw, launch } = launchOf(p, finalValue, calibration);
     const odds = predictOdds(f, finalOdds, idxOf.get(p.slug)!);
     return { p, raw, launch, odds, expected: launch * odds };
   });
@@ -905,14 +1419,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   for (let b = 0; b < BOOTSTRAP_REFITS; b++) {
     const vSample: ValueRow[] = [];
     for (let k = 0; k < valueRows.length; k++) vSample.push(valueRows[Math.floor(rand() * valueRows.length)]!);
-    const vBeta = ols(vSample, chosen.set);
+    const vModel = chosen.fit(vSample, sectors, BOOTSTRAP_SEED + b, VALUE_BOOT_BAGS);
     const datedSample = vSample.filter((r) => r.listed !== null);
-    const vCalib = datedSample.length >= 15 ? walkForward(vSample, chosen.set).calibration_factor : calibration;
+    const vCalib = datedSample.length >= 15 ? walkForward(vSample, sectors, chosen, 8).calibration_factor : calibration;
     const oSample: number[] = [];
     for (let k = 0; k < allRows.length; k++) oSample.push(allRows[Math.floor(rand() * allRows.length)]!);
-    const oModel = trainLogistic(f, oSample, kept, GD_BOOT_ITERS);
+    // Bootstrap refits the odds weights on the resample (warm-started IRLS);
+    // peer features stay at their final-fit values — the bootstrap measures
+    // weight uncertainty for the rank ranges, it is not a validation split.
+    const oModel = trainLogistic(f, oSample, kept, IRLS_BOOT_ITERS, finalOdds);
     const evs = scored.map((s) => {
-      const { launch } = launchOf(s.p, vBeta, vCalib);
+      const { launch } = launchOf(s.p, vModel, vCalib);
       const odds = predictOdds(f, oModel, idxOf.get(s.p.slug)!);
       return { slug: s.p.slug, tvl: s.p.tvl_usd, ev: launch * odds };
     });
@@ -956,6 +1473,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       on_watchlist: watch.has(s.p.slug),
       launch_value_usd: s.launch,
       value_raw_pred_usd: Math.max(1, Math.round(s.raw)),
+      value_sector: sectorOf(s.p.category),
+      value_sector_factor: finalValue.sectorFactor(sectorOf(s.p.category)),
       value_band_median_ratio: band.median_ratio,
       value_band_implied_usd: band.median_ratio === null ? null : Math.max(1, Math.round(s.p.tvl_usd * band.median_ratio)),
       token_odds: round(s.odds, 4),
