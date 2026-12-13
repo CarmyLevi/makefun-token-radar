@@ -1,4 +1,16 @@
-// Token Radar model v4 for make.fun bounty token-radar-01.
+// Token Radar model v5 for make.fun bounty token-radar-01.
+//
+// v5 keeps the v4 estimators byte-for-byte (the ranked board is unchanged:
+// bagged Huber value curve with sector peers, peer-cohort ridge logistic
+// odds) and adds one piece of display evidence — odds reliability bins on
+// the hash holdout (calibrationBins) — so the dashboard cover can chart
+// predicted vs observed launch rates. The v5 work is presentation: an
+// evidence-first cover readable at contact-sheet size, a focused detail
+// view, and JPEG screenshots that keep the dossier lean. File map:
+// snapshot parsing + accounting rules, feature engineering (peer cohorts),
+// the odds model (IRLS logistic + held-out scoring), the value model
+// (candidate curves + walk-forward/hash validation), farm plans, and
+// buildRadar, which assembles board + model card + bootstrap ranges.
 //
 // Input: the sealed snapshot (input/snapshot.json) — a frozen DefiLlama protocol
 // universe of 758 protocols. Output: a ranked board of every candidate
@@ -235,6 +247,8 @@ export interface SplitCard {
 export interface OddsCard {
   hash_split: SplitCard;
   time_split: SplitCard;
+  /** Reliability bins on the hash holdout (mean prediction vs observed rate). */
+  calibration: { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[];
   ablation: { group: string; brier_without: number; helps: boolean }[];
   kept_groups: string[];
   dropped_groups: string[];
@@ -289,7 +303,7 @@ export interface Radar {
 }
 
 export const MODEL = {
-  name: 'radar-value-v4',
+  name: 'radar-value-v5',
   unknown_age_days: 365,
   age_cap_days: 1095,
   chain_cap: 8,
@@ -922,6 +936,40 @@ function splitCard(f: Featurized, fitRows: number[], holdRows: number[], model: 
   };
 }
 
+/**
+ * Reliability bins for the odds model on a held-out slice: predicted odds
+ * grouped into ten equal-width bins, each reporting its mean prediction
+ * against the observed live-token rate. Display evidence only (the cover's
+ * calibration chart); computed from holdout predictions the fit never saw,
+ * so a well-calibrated model tracks the diagonal.
+ */
+function calibrationBins(
+  f: Featurized,
+  rows: number[],
+  model: LogisticModel,
+): { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[] {
+  const bins: { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[] = [];
+  for (let b = 0; b < 10; b++) {
+    const lo = b / 10;
+    const hi = (b + 1) / 10;
+    let n = 0;
+    let predSum = 0;
+    let obsSum = 0;
+    for (const i of rows) {
+      const p = predictOdds(f, model, i);
+      if (p >= lo && (p < hi || (b === 9 && p <= 1))) {
+        n++;
+        predSum += p;
+        obsSum += f.y[i]!;
+      }
+    }
+    if (n > 0) {
+      bins.push({ lo: round(lo, 2), hi: round(hi, 2), n, mean_pred: round(predSum / n, 4), obs_rate: round(obsSum / n, 4) });
+    }
+  }
+  return bins;
+}
+
 // ---------------------------------------------------------------- value model
 
 interface ValueRow {
@@ -1378,6 +1426,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const oddsCard: OddsCard = {
     hash_split: hashCard,
     time_split: timeCard,
+    calibration: calibrationBins(fHash, hashHold, hashModel),
     ablation,
     kept_groups: [...kept],
     dropped_groups: GROUP_NAMES.filter((g) => !kept.has(g)),
