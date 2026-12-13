@@ -1,20 +1,12 @@
-// Token Radar v5 dashboard: renders window.RADAR (data.js, written by
-// main.ts). Static and offline: no network calls anywhere.
-//
-// v5 is a presentation release over the v4 models (board unchanged). The
-// first screen is an evidence cover built to stay readable when shrunk:
-// four headline tiles (value held-out errors — expanding walk-forward
-// labelled beside the stricter splits; odds Brier/AUC on two splits; the
-// 758 accounting as a stacked bar; farm verdict counts), the board's top
-// 5 with each EV decomposed as launch x odds, and two charts (odds
-// reliability bins on the hash holdout; fitted size curve over all 209
-// candidates). Every number is computed by lib/model.ts at build time.
-// Below: model cards, the full searchable board, per-protocol detail
-// decompositions, and the model card (candidates, sectors, ablation).
-//
-// Deep links: ?detail=<slug> opens the wide focused detail; ?verdict= /
-// ?q= / ?cat= / ?watch=1 / ?sort= preset filters (a verdict filter
-// raises a scenario banner and enlarges rows). No params: cover first.
+// Token Radar v6 dashboard: renders window.RADAR (data.js, written by
+// main.ts). Static and offline: no network calls anywhere. The first
+// screen is an evidence cover built to stay readable when shrunk: four
+// headline tiles (value held-out errors incl. LOO; odds Brier/AUC on
+// three splits; the 758 accounting bar; farm verdicts), the board's top
+// 5 decomposed as launch x odds, and two charts (odds reliability bins;
+// fitted cubic size curve). Every number is computed by lib/model.ts at
+// build time. Deep links: ?detail=<slug> focused detail; ?verdict= /
+// ?q= / ?cat= / ?watch=1 / ?sort= preset filters.
 (function () {
   'use strict';
   var DATA = window.RADAR;
@@ -79,17 +71,18 @@
     var fs = mc.farm_summary;
     document.getElementById('mcard-value').innerHTML =
       '<h3>Launch value — ' + esc(v.method) + '</h3>' +
-      '<span class="big">log<sub>10</sub>(mcap) = ' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 3) + '·log<sub>10</sub>(TVL)<sup>2</sup></span><br>' +
-      'Fitted on <b>' + v.n_fit + '</b> live protocols with a market cap, with sector peer offsets; chosen over the plain OLS curve only because it beat it on both held-out splits. ' +
+      '<span class="big">log<sub>10</sub>(mcap) = ' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 3) + '·log<sub>10</sub>(TVL)<sup>2</sup> ' + fmtSigned(v.d, 4) + '·log<sub>10</sub>(TVL)<sup>3</sup></span><br>' +
+      'Fitted on <b>' + v.n_fit + '</b> live protocols with a market cap, with sector and traded-chain peer offsets; kept only because it beat the v5 estimator and the OLS curve on both held-out splits. ' +
       'Walk-forward: fit ' + v.wf.fit_n + ' → calibrate x' + v.wf.calibration_factor.toFixed(3) + ' on ' + v.wf.calib_n +
       ' → median factor error <b>x' + v.wf.median_factor_error.toFixed(2) + '</b> on the untouched latest ' + v.wf.test_n + '. ' +
-      'Hash split (fit hash-0 n=' + v.hash_split.fit_n + ' → judge hash-1 n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b>; expanding-window WF: <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b> over ' + v.wf_expanding.test_n + ' judged rows.';
+      'Hash split: <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (n=' + v.hash_split.test_n + '); expanding WF: <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b> (' + v.wf_expanding.test_n + ' judged); leave-one-out: <b>x' + v.loo_factor_error.toFixed(2) + '</b>.';
     document.getElementById('mcard-odds').innerHTML =
-      '<h3>Token odds — peer-cohort logistic regression</h3>' +
+      '<h3>Token odds — bagged peer-cohort logistic regression</h3>' +
       '<span class="big">Brier ' + o.hash_split.brier.toFixed(3) + ' · AUC ' + o.hash_split.auc.toFixed(3) + '</span><br>' +
-      'Hash holdout (' + o.hash_split.holdout_n + ' protocols) vs constant-rate baseline ' + o.hash_split.baseline_brier.toFixed(3) +
-      '; time holdout Brier ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) + '. ' +
-      'Peer-cohort rates (category, sector, chain and listing-year cohorts + kNN peers) are computed from the training slice only. ' +
+      'Hash holdout (' + o.hash_split.holdout_n + ' protocols) vs baseline ' + o.hash_split.baseline_brier.toFixed(3) +
+      '; time holdout ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) +
+      '; expanding WF ' + o.wf_expanding.brier.toFixed(3) + ' · AUC ' + o.wf_expanding.auc.toFixed(3) + ' (n=' + o.wf_expanding.holdout_n + '). ' +
+      'Peer rates (category, sector, chain, listing-year cohorts + self-excluded kNN peers) come from the training slice only; predictions are the median of 30 bootstrap refits. ' +
       'Groups kept: <b>' + o.kept_groups.join(', ') + '</b>' + (o.dropped_groups.length ? '; dropped on ablation: <b>' + o.dropped_groups.join(', ') + '</b>' : '') + '.';
     document.getElementById('mcard-farm').innerHTML =
       '<h3>Farm verdicts — $' + FARM.hurdle_per_hour + '/hour hurdle</h3>' +
@@ -98,7 +91,7 @@
       ' opportunity cost; the $' + FARM.position_usd + ' position is retained, not consumed), ' + FARM.hours +
       ' h. Pool ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% of launch value; capture ' +
       oneIn(FARM.capture_conservative) + ' / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) +
-      ' (~20k wallets, points-weighted; top-decile activity ≈3.3x median share). Best base EV/hour: <b>' + fmtUsd(fs.best_per_hour) + '</b>.';
+      ' (~20k wallets; top-decile ≈3.3x median). Best base EV/hour: <b>' + fmtUsd(fs.best_per_hour) + '</b>.';
   }
 
   // ----------------------------------------------------------------- cover
@@ -140,7 +133,7 @@
     var curvePts = [];
     for (var t = 0; t <= 24; t++) {
       var xv = x0 + (x1 - x0) * t / 24;
-      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
+      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + v.d * xv * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
     }
     return '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Fitted size curve over all candidates">' +
       '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#0d1626"/>' +
@@ -155,13 +148,14 @@
     var acc = mc.accounting;
     var fs = mc.farm_summary;
     var ols = v.extra_regressor_test.filter(function (t) { return t.regressors.indexOf('OLS') !== -1; })[0];
+    var v5c = v.extra_regressor_test.filter(function (t) { return t.regressors.indexOf('v5 ') === 0; })[0];
     var tiles =
       '<div class="tile"><span class="tlabel">Launch value · held-out error</span>' +
       '<span class="tbig">x' + v.wf_expanding.median_factor_error.toFixed(2) + ' <small>expanding WF</small></span>' +
-      '<span class="tsub">Expanding-window walk-forward (' + v.wf_expanding.test_n + ' judged). Stricter splits: walk-forward <b>x' + v.wf.median_factor_error.toFixed(2) + '</b> (latest ' + v.wf.test_n + '), hash <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (n=' + v.hash_split.test_n + '). Bagged Huber + sector peers; beat OLS x' + ols.median_factor_error.toFixed(2) + '/x' + ols.hash_factor_error.toFixed(2) + ' on both.</span></div>' +
+      '<span class="tsub">Expanding-window walk-forward (' + v.wf_expanding.test_n + ' judged). Stricter splits: walk-forward <b>x' + v.wf.median_factor_error.toFixed(2) + '</b> (latest ' + v.wf.test_n + '), hash <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (n=' + v.hash_split.test_n + '), LOO <b>x' + v.loo_factor_error.toFixed(2) + '</b>. Cubic Huber + sector &amp; chain peers; beat v5 x' + v5c.median_factor_error.toFixed(2) + '/x' + v5c.hash_factor_error.toFixed(2) + ' and OLS on both.</span></div>' +
       '<div class="tile"><span class="tlabel">Token odds · held-out</span>' +
       '<span class="tbig">' + o.hash_split.brier.toFixed(3) + ' <small>Brier · AUC ' + o.hash_split.auc.toFixed(3) + '</small></span>' +
-      '<span class="tsub">Hash holdout n=' + o.hash_split.holdout_n + ' vs baseline ' + o.hash_split.baseline_brier.toFixed(3) + '. Time split ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) + ' (n=' + o.time_split.holdout_n + '). Peer cohorts from the training slice only.</span></div>' +
+      '<span class="tsub">Hash holdout n=' + o.hash_split.holdout_n + ' vs baseline ' + o.hash_split.baseline_brier.toFixed(3) + '. Time ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) + '; expanding WF ' + o.wf_expanding.brier.toFixed(3) + ' · AUC ' + o.wf_expanding.auc.toFixed(3) + '. Bagged peer logistic; peers from the training slice only.</span></div>' +
       '<div class="tile"><span class="tlabel">Accounting · every protocol placed</span>' +
       '<span class="tbig">' + acc.total + ' <small>= ' + acc.live + ' + ' + acc.excluded + ' + ' + acc.ranked + '</small></span>' +
       '<span class="acctbar"><i class="a-live" style="width:' + (acc.live / acc.total * 100).toFixed(1) + '%"></i><i class="a-excl" style="width:' + (acc.excluded / acc.total * 100).toFixed(1) + '%"></i><i class="a-rank" style="width:' + (acc.ranked / acc.total * 100).toFixed(1) + '%"></i></span>' +
@@ -183,15 +177,15 @@
       '<div class="cover-main">' +
         '<div class="cover-panel"><h2>Board — top 5 of ' + rows.length + ' <span class="sub">by expected value = launch value x token odds · click a row for its decomposition</span></h2>' +
         '<table class="top5"><thead><tr><th>#</th><th>Protocol</th><th class="num">Expected value</th><th class="num">Rank range</th><th class="num">Base EV/h</th><th>Verdict</th></tr></thead><tbody>' + top5 + '</tbody></table>' +
-        '<p class="cnote" style="color:var(--muted);font-size:13.5px;margin:8px 0 0">Rank ranges from ' + mc.bootstrap.refits + ' seeded bootstrap refits of both models (p5-p95). The full board of ' + rows.length + ' follows below, searchable and filterable.</p></div>' +
+        '<p class="cnote" style="color:var(--muted);font-size:13.5px;margin:8px 0 0">Rank ranges: ' + mc.bootstrap.refits + ' seeded bootstrap refits (p5-p95). Full board of ' + rows.length + ' below.</p></div>' +
         '<div class="cover-charts">' +
           '<div class="chartbox"><h3>Odds calibration — hash holdout (n=' + o.hash_split.holdout_n + ')</h3>' + calibrationChart() +
-          '<p class="cnote">Predicted odds vs observed live-token rate per bin (dot size = bin n); dashed = perfect calibration. Brier ' + o.hash_split.brier.toFixed(3) + ' vs ' + o.hash_split.baseline_brier.toFixed(3) + ' baseline.</p></div>' +
+          '<p class="cnote">Predicted vs observed live-token rate per bin (dot = bin); dashed = perfect calibration. Brier ' + o.hash_split.brier.toFixed(3) + ' vs ' + o.hash_split.baseline_brier.toFixed(3) + ' baseline.</p></div>' +
           '<div class="chartbox"><h3>Fitted size curve — all ' + rows.length + ' candidates</h3>' + sizeCurveMini() +
-          '<p class="cnote">Dashed: 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ', fitted on ' + v.n_fit + ' live protocols. Gold dots: top 5.</p></div>' +
+          '<p class="cnote">Dashed: 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup> ' + fmtSigned(v.d, 4) + '·log10(TVL)<sup>3</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ', fitted on ' + v.n_fit + ' live protocols. Gold dots: top 5.</p></div>' +
         '</div>' +
       '</div>' +
-      '<p class="cover-foot"><b>How to read this radar:</b> expected value ranks the board; the verdict prices farming it ($' + FARM.cost_usd + ' cash cost, ' + FARM.hours + ' h, ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% pool, capture ' + oneIn(FARM.capture_conservative) + ' / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) + '). Every row below decomposes value, odds, uncertainty and farm plan. Research only.</p>';
+      '<p class="cover-foot"><b>How to read this radar:</b> expected value ranks the board; the verdict prices farming it ($' + FARM.cost_usd + ' cash cost, ' + FARM.hours + ' h, ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% pool, capture ' + oneIn(FARM.capture_conservative) + ' / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) + '). Every row decomposes value, odds, uncertainty and farm plan.</p>';
     document.querySelectorAll('#cover tr[data-slug]').forEach(function (tr) {
       tr.addEventListener('click', function () { selectRow(tr.getAttribute('data-slug')); });
     });
@@ -327,14 +321,14 @@
     var curvePts = [];
     for (var t = 0; t <= 20; t++) {
       var xv = x0 + (x1 - x0) * t / 20;
-      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
+      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + v.d * xv * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
     }
     var line = '<polyline points="' + curvePts.join(' ') + '" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4 3"/>';
     return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Fitted size curve">' +
       '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#0d1626"/>' + line + dots +
       '<text x="' + pad + '" y="' + (h - 6) + '" fill="#93a5c2" font-size="9">TVL (log) →</text>' +
       '<text x="4" y="12" fill="#93a5c2" font-size="9">launch value (log)</text></svg>' +
-      '<p class="note">Dashed: fitted size curve 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ' (sector peer offset x' + r.value_sector_factor.toFixed(2) + ' for ' + esc(r.value_sector) + ' sits inside each dot). Gold dot: ' + esc(r.name) + ' among all ' + rows.length + ' candidates.</p>';
+      '<p class="note">Dashed: fitted size curve 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup> ' + fmtSigned(v.d, 4) + '·log10(TVL)<sup>3</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ' (sector peer offset x' + r.value_sector_factor.toFixed(2) + ' for ' + esc(r.value_sector) + ' sits inside each dot). Gold dot: ' + esc(r.name) + ' among all ' + rows.length + ' candidates.</p>';
   }
 
   function partBars(r) {
@@ -348,7 +342,8 @@
       ['Category', r.odds_parts.category, 'category'],
       ['Peer cohorts', r.odds_parts.peer, 'peer'],
       ['Chain identity', r.odds_parts.chain_id, 'chain-id'],
-      ['Name & peers', r.odds_parts.name_extra, 'name-extra']
+      ['Name & peers', r.odds_parts.name_extra, 'name-extra'],
+      ['Peer interactions', r.odds_parts.interactions, 'interactions']
     ];
     var max = Math.max.apply(null, parts.map(function (p) { return Math.abs(p[1]); }).concat([0.1]));
     return parts.map(function (p) {
@@ -401,7 +396,7 @@
         '<div><span>x token odds ' + Math.round(r.token_odds * 100) + '% = expected value</span><b>' + fmtFull(r.implied_value_usd) + '</b></div>' +
       '</div>' +
       '<h3>Odds decomposition (log-odds by group)</h3>' + partBars(r) +
-      '<p class="note">Group contributions sum (with the bias) to the log-odds behind the ' + Math.round(r.token_odds * 100) + '% odds. Groups dropped by the held-out ablation contribute 0.</p>' +
+      '<p class="note">Contributions sum (with bias) to the log-odds behind the ' + Math.round(r.token_odds * 100) + '% odds (base-fit decomposition of the bagged prediction). Dropped groups contribute 0.</p>' +
       '</div><div>' +
       '<h3>Farm economics (scenario model)</h3><div class="wf">' +
         '<div><span>Airdrop pool if launched (' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% of launch; typical range 5-10%)</span><b>' + fmtFull(FARM.airdrop_pool_share * r.launch_value_usd) + '</b></div>' +
@@ -413,7 +408,7 @@
         '<div><span>Hurdle break-even capture (base EV/hour = $' + FARM.hurdle_per_hour + ')</span><b>' + breakevenLabel(r) + ' of pool</b></div>' +
       '</div><p class="note">' + esc(verdictWhy) + ' Base capture ≈1/6000 (~20k wallets, points-weighted, top-decile ≈3.3x median); hurdle $' + FARM.hurdle_per_hour + '/hour opportunity cost.</p>' +
       '<h3>Costed farm plan</h3><ol>' + steps + '</ol>' +
-      '<p class="note">Plan totals match the model: $' + FARM.cost_usd + ' cash cost (the $' + FARM.position_usd + ' position stays yours), ' + FARM.hours + ' hours over ' + FARM.weeks + ' weeks. Research only: points may never convert; verify audits and official channels before depositing.</p>' +
+      '<p class="note">Plan totals match the model: $' + FARM.cost_usd + ' cash cost ($' + FARM.position_usd + ' position stays yours), ' + FARM.hours + ' hours over ' + FARM.weeks + ' weeks. Research only: points may never convert.</p>' +
       '<h3>Uncertainty (' + mc.bootstrap.refits + ' bootstrap refits)</h3><div class="wf">' +
         '<div><span>Rank range (p5-p95)</span><b>#' + r.rank_p5 + ' - #' + r.rank_p95 + '</b></div>' +
         '<div><span>Expected-value interval (p5-p95)</span><b>' + fmtUsd(r.ev_p5) + ' - ' + fmtUsd(r.ev_p95) + '</b></div>' +
@@ -430,33 +425,34 @@
       return '<tr><td>' + esc(b.label) + '</td><td class="num">' + b.n + '</td><td class="num">' + (b.median_ratio === null ? 'n/a' : b.median_ratio.toFixed(3)) + '</td></tr>';
     }).join('');
     var testRows = v.extra_regressor_test.map(function (t) {
-      return '<tr><td>' + esc(t.regressors) + '</td><td class="num">x' + t.median_factor_error.toFixed(2) + '</td><td class="num">x' + t.hash_factor_error.toFixed(2) + '</td><td class="num">' + t.median_ratio.toFixed(3) + '</td><td class="' + (t.kept ? 'kept' : 'dropped') + '">' + (t.kept ? 'kept' : 'rejected') + '</td></tr>';
+      return '<tr><td>' + esc(t.regressors) + '</td><td class="num">x' + t.median_factor_error.toFixed(2) + '</td><td class="num">x' + t.hash_factor_error.toFixed(2) + '</td><td class="num">' + (t.loo_factor_error === null ? '—' : 'x' + t.loo_factor_error.toFixed(2)) + '</td><td class="num">' + t.median_ratio.toFixed(3) + '</td><td class="' + (t.kept ? 'kept' : 'dropped') + '">' + (t.kept ? 'kept' : 'rejected') + '</td></tr>';
     }).join('');
     var sectorRows = v.sector_factors.map(function (s) {
       return '<tr><td>' + esc(s.sector) + '</td><td class="num">x' + s.factor.toFixed(2) + '</td></tr>';
     }).join('');
     document.getElementById('panel-value').innerHTML =
       '<h3>Launch value — ' + esc(v.method) + '</h3>' +
-      '<p>Four candidates fitted on the <b>' + v.n_fit + '</b> live protocols with a market cap, judged on two held-out splits; the winner ships only because it beat the plain OLS curve on <b>both</b>. Size curve: <b>log<sub>10</sub>(mcap) = ' + v.a.toFixed(4) + ' ' + fmtSigned(v.b, 4) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 4) + '·log<sub>10</sub>(TVL)<sup>2</sup></b>, plus age, momentum, breadth, Ethereum flag and sector offsets (sublinear: larger TVL, lower mcap/TVL).</p>' +
+      '<p>' + v.extra_regressor_test.length + ' candidates fitted on the <b>' + v.n_fit + '</b> live protocols with a market cap, judged on two held-out splits plus leave-one-out; the v6 estimator ships only because it beat the v5 estimator and the OLS curve on <b>both</b> splits. Size curve: <b>log<sub>10</sub>(mcap) = ' + v.a.toFixed(4) + ' ' + fmtSigned(v.b, 4) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 4) + '·log<sub>10</sub>(TVL)<sup>2</sup> ' + fmtSigned(v.d, 4) + '·log<sub>10</sub>(TVL)<sup>3</sup></b>, plus age/momentum curvature, size interactions, sector offsets and traded-chain peer flags.</p>' +
       '<p><b>Walk-forward</b> (listed_at order, ' + v.wf.dated_n + ' dated rows): fit earliest ' + v.wf.fit_n + ', calibrate <b>x' + v.wf.calibration_factor.toFixed(4) + '</b> on the next ' + v.wf.calib_n + ', judge the untouched latest ' + v.wf.test_n + ': <b>median factor error x' + v.wf.median_factor_error.toFixed(2) + '</b> (median pred/actual ' + v.wf.median_ratio.toFixed(3) + '). Final model refits all ' + v.n_fit + ' rows with that calibration.</p>' +
-      '<p><b>Hash split</b>: fit hash-0 (n=' + v.hash_split.fit_n + '), judge untouched hash-1 (n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (ratio ' + v.hash_split.median_ratio.toFixed(3) + ', no calibration). <b>Expanding-window WF</b> (' + v.wf_expanding.blocks + ' blocks, ' + v.wf_expanding.test_n + ' judged): <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b>. Scatter around any TVL curve is wide, so launch values are order-of-magnitude — hence the bootstrap interval on every row. Error reported, not hidden.</p>' +
-      '<table><thead><tr><th>Candidate estimator</th><th class="num">WF factor</th><th class="num">Hash factor</th><th class="num">WF median ratio</th><th>Verdict</th></tr></thead><tbody>' + testRows + '</tbody></table>' +
+      '<p><b>Hash split</b>: fit hash-0 (n=' + v.hash_split.fit_n + '), judge untouched hash-1 (n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (ratio ' + v.hash_split.median_ratio.toFixed(3) + ', no calibration). <b>Expanding-window WF</b> (' + v.wf_expanding.blocks + ' blocks, ' + v.wf_expanding.test_n + ' judged): <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b>. <b>Leave-one-out</b> (refit 128 times, judge the left-out row): <b>x' + v.loo_factor_error.toFixed(2) + '</b>. Scatter around any TVL curve stays wide, so launch values are order-of-magnitude — hence the bootstrap interval on every row.</p>' +
+      '<table><thead><tr><th>Candidate estimator</th><th class="num">WF factor</th><th class="num">Hash factor</th><th class="num">LOO factor</th><th class="num">WF median ratio</th><th>Verdict</th></tr></thead><tbody>' + testRows + '</tbody></table>' +
       '<table><thead><tr><th>Sector peer offset</th><th class="num">Factor</th></tr></thead><tbody>' + sectorRows + '</tbody></table>' +
       '<table><thead><tr><th>TVL band (peer check)</th><th class="num">Live n</th><th class="num">Median mcap/TVL</th></tr></thead><tbody>' + bandRows + '</tbody></table>' +
-      '<p class="note">Sectors are a fixed keyword grouping of the snapshot categories (dex, lending, cdp-stable, yield, staking, bridge, derivs, rwa, liquid, other); offsets are ridge-shrunk inside the Huber fit, and the bagged winner takes the median prediction of 60 bootstrap refits.</p>';
+      '<p class="note">Sectors are a fixed keyword grouping of the snapshot categories; offsets are ridge-shrunk inside the Huber fit; the bagged winner takes the median of 60 bootstrap refits. Chain peer flags cover chains carried by ≥6 live-mcap protocols (penalty 20).</p>';
 
     var ablRows = o.ablation.map(function (a) {
       return '<tr><td>' + esc(a.group) + '</td><td class="num">' + a.brier_without.toFixed(4) + '</td><td class="' + (a.helps ? 'kept' : 'dropped') + '">' + (a.helps ? 'kept' : 'dropped') + '</td></tr>';
     }).join('');
     var w = o.weights;
     document.getElementById('panel-odds').innerHTML =
-      '<h3>Token odds — peer-cohort logistic regression</h3>' +
-      '<p>' + esc(o.fit.method) + ' (ridge lambda ' + o.fit.lam + ', bias exempt) on all ' + acc.total + ' protocols, live-token = 1. Features: size, age, momentum, breadth, chain flags, category one-hots, peer-cohort live rates (category, sector, category x chain/TVL-band/age-band, listing-year, chain rates, kNN peer fraction), top-chain flags, name/peer extras. Peer statistics come from the training slice only — held-out rows never feed their own features.</p>' +
+      '<h3>Token odds — bagged peer-cohort logistic regression</h3>' +
+      '<p>' + esc(o.fit.method) + ' (ridge lambda ' + o.fit.lam + ', category penalty 12, bias exempt) on all ' + acc.total + ' protocols, live-token = 1. Features: size, age, momentum, breadth, chain flags, category one-hots, peer-cohort live rates (category, sector, category x chain/TVL-band/age-band, listing-year, chain rates, self-excluded kNN peer fraction), peer-rate interactions, top-chain flags, name/peer extras. Peer statistics come from the training slice only — held-out rows never feed their own features, and a training row never counts as its own kNN peer.</p>' +
       '<table><thead><tr><th>Held-out split</th><th class="num">Fit / holdout</th><th class="num">Brier</th><th class="num">AUC</th><th class="num">Baseline Brier</th></tr></thead><tbody>' +
       '<tr><td>Slug-hash half split</td><td class="num">' + o.hash_split.fit_n + ' / ' + o.hash_split.holdout_n + '</td><td class="num"><b>' + o.hash_split.brier.toFixed(4) + '</b></td><td class="num">' + o.hash_split.auc.toFixed(4) + '</td><td class="num">' + o.hash_split.baseline_brier.toFixed(4) + '</td></tr>' +
       '<tr><td>listed_at time split</td><td class="num">' + o.time_split.fit_n + ' / ' + o.time_split.holdout_n + '</td><td class="num"><b>' + o.time_split.brier.toFixed(4) + '</b></td><td class="num">' + o.time_split.auc.toFixed(4) + '</td><td class="num">' + o.time_split.baseline_brier.toFixed(4) + '</td></tr>' +
+      '<tr><td>Expanding-window WF (' + o.wf_expanding.blocks + ' blocks)</td><td class="num">refit per block / ' + o.wf_expanding.holdout_n + '</td><td class="num"><b>' + o.wf_expanding.brier.toFixed(4) + '</b></td><td class="num">' + o.wf_expanding.auc.toFixed(4) + '</td><td class="num">—</td></tr>' +
       '</tbody></table>' +
-      '<p>Both holdouts beat the constant-rate baseline (rate ' + o.hash_split.baseline_rate.toFixed(3) + ' hash / ' + o.time_split.baseline_rate.toFixed(3) + ' time). The time split is harder — later-listed protocols launch at different rates — and the board says so instead of quoting only the friendlier split.</p>' +
+      '<p>All holdouts beat the constant-rate baseline (rate ' + o.hash_split.baseline_rate.toFixed(3) + ' hash / ' + o.time_split.baseline_rate.toFixed(3) + ' time). The time split is harder — later-listed protocols launch at different rates — and is reported, not hidden.</p>' +
       '<table><thead><tr><th>Group ablation (hash holdout)</th><th class="num">Brier without</th><th>Verdict</th></tr></thead><tbody>' + ablRows + '</tbody></table>' +
       '<p class="note">Full-model hash Brier ' + o.hash_split.brier.toFixed(4) + '. A group is kept only if removing it worsens the holdout Brier. Final weights — bias ' + fmtSigned(w.bias, 3) +
       ', size [' + w.size.map(function (x) { return fmtSigned(x, 3); }).join(', ') + '], age [' + w.age.map(function (x) { return fmtSigned(x, 3); }).join(', ') +
