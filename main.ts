@@ -1,8 +1,11 @@
-// Token Radar entry for make.fun bounty token-radar-01 (Node 22, stdlib only).
+// Token Radar v3 entry for make.fun bounty token-radar-01 (Node 22, stdlib only).
 //
 // Reads the sealed snapshot (default /input/snapshot.json, or --input <file|dir>),
-// scores the pre-token protocols with lib/model.ts, and writes to the output
-// directory (default /output, or MAKEFUN_OUTPUT_DIR, or --output <dir>):
+// fits the v3 models in lib/model.ts on the snapshot's own data (a walk-forward
+// validated size curve for launch value, a held-out validated logistic
+// regression for token odds, 200 bootstrap refits for rank ranges), ranks
+// every candidate pre-token protocol by expected value, and writes to the
+// output directory (default /output, or MAKEFUN_OUTPUT_DIR, or --output <dir>):
 //   board.json    the ranked board the gate checks
 //   data.js       the same board for the dashboard page
 //   dashboard/    copied from this repository (index.html, app.css, app.js)
@@ -86,7 +89,14 @@ writeFileSync(
   }),
 );
 
+const card = radar.model_card;
+const acc = card.accounting;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows ranked\n` +
+    `token radar: accounting ${acc.total} = ${acc.live} live + ${acc.excluded} excluded pre-token + ${acc.ranked} ranked\n` +
+    `token radar: value size curve a=${card.value.a} b=${card.value.b} (n=${card.value.n_fit}), walk-forward median factor error x${card.value.wf.median_factor_error}, calibration x${card.value.wf.calibration_factor}\n` +
+    `token radar: value hash split (fit ${card.value.hash_split.fit_n} / test ${card.value.hash_split.test_n}) median factor error x${card.value.hash_split.median_factor_error}, median ratio ${card.value.hash_split.median_ratio}\n` +
+    `token radar: farm verdicts FARM ${card.farm_summary.counts.FARM} / WATCH ${card.farm_summary.counts.WATCH} / WAIT ${card.farm_summary.counts.WAIT} / SKIP ${card.farm_summary.counts.SKIP} (cash cost $${card.farm_assumptions.cost_usd}, base capture 1/6000, hurdle $${card.farm_summary.hurdle_per_hour}/h, best base EV/hour $${card.farm_summary.best_per_hour})\n` +
+    `token radar: odds holdout Brier hash ${card.odds.hash_split.brier} (AUC ${card.odds.hash_split.auc}) / time ${card.odds.time_split.brier} (AUC ${card.odds.time_split.auc}) vs baselines ${card.odds.hash_split.baseline_brier} / ${card.odds.time_split.baseline_brier}\n` +
     `token radar: wrote board.json, data.js, dashboard (${dash.length} files), screenshots (${shots.length} images), dossier.json to ${out}\n`,
 );
