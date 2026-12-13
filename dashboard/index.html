@@ -3,20 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar: pre-token protocols ranked by expected value</title>
+<title>Token Radar v3: pre-token protocols ranked by fitted expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="top">
-  <h1>Token Radar</h1>
-  <p class="tag">Pre-token protocols ranked by expected value: launch value if a token launches, stepped down by the odds it ever does. Odds come from the peers' record in the same snapshot, and every model term is held-out tested below. No network, no wallet, research only.</p>
-  <div id="stats" class="stats"></div>
+<header class="hero">
+  <div class="hero-top">
+    <div>
+      <h1>Token Radar <span class="vtag">v3</span></h1>
+      <p class="tag">Every candidate pre-token protocol ranked by expected value: a <b>fitted size-curve launch value</b> stepped down by <b>fitted token odds</b>, both trained on this snapshot's own 758 protocols and validated on held-out slices (two-split discipline: walk-forward by time AND hash split). Bootstrap rank ranges, costed farm plans, and a $15/hour hurdle verdict on every row.</p>
+    </div>
+    <div class="hero-meta" id="hero-meta"></div>
+  </div>
+  <div id="evidence" class="evidence" aria-label="Model evidence"></div>
   <p id="integrity" class="integrity"></p>
 </header>
 
+<section class="modelstrip" aria-label="Model summary">
+  <article class="mcard" id="mcard-value"></article>
+  <article class="mcard" id="mcard-odds"></article>
+  <article class="mcard" id="mcard-farm"></article>
+</section>
+
 <section class="controls" aria-label="Filters">
   <label>Search
-    <input id="q" type="search" placeholder="name or slug" size="20">
+    <input id="q" type="search" placeholder="name or slug" size="18">
   </label>
   <label>Category
     <select id="cat"><option value="all">All categories</option></select>
@@ -30,57 +41,51 @@
       <option value="SKIP">SKIP</option>
     </select>
   </label>
-  <label>Min TVL (USD)
-    <input id="mintvl" type="number" min="0" step="1000000" value="0">
-  </label>
-  <label>Watchlist
-    <select id="watch">
-      <option value="all">All rows</option>
-      <option value="yes">Watchlist only</option>
-      <option value="no">Below the floor</option>
-    </select>
-  </label>
+  <label class="check"><input id="watchonly" type="checkbox"> Watchlist only</label>
   <label>Sort by
     <select id="sort">
       <option value="rank">Rank (expected value)</option>
-      <option value="tvl">TVL, high to low</option>
-      <option value="odds">Token odds, high to low</option>
-      <option value="change">7d change, high to low</option>
-      <option value="age">Age, oldest first</option>
+      <option value="ev">Expected value</option>
+      <option value="odds">Token odds</option>
+      <option value="launch">Launch value</option>
+      <option value="tvl">TVL</option>
+      <option value="perhour">Farm EV / hour</option>
     </select>
   </label>
   <button id="reset" type="button">Reset</button>
+  <span id="count" class="count" aria-live="polite"></span>
 </section>
-
-<section class="sliders" aria-label="Model sandbox">
-  <span class="slab">Model sandbox (re-ranks live):</span>
-  <label>TVL share <input id="s-share" type="range" min="10" max="60" step="5" value="30"><b id="s-share-v">30%</b></label>
-  <label>Momentum weight <input id="s-mom" type="range" min="0" max="100" step="10" value="40"><b id="s-mom-v">40%</b></label>
-  <label>Odds <select id="s-odds"><option value="on">on</option><option value="off">off (launch value only)</option></select></label>
-</section>
-
-<p id="status" class="status"></p>
+<p class="legend"><span class="vbadge v-FARM">FARM</span> base EV/hour &ge; $15 with odds &ge; 30% · <span class="vbadge v-WATCH">WATCH</span> base EV/hour &ge; $5 · <span class="vbadge v-WAIT">WAIT</span> 7d drop beyond -25% (falling knife) · <span class="vbadge v-SKIP">SKIP</span> below the watch line at base capture (1/6000 of a 7.5% pool). Click any row for its full decomposition, including conservative/base/optimistic EV per hour. Press <kbd>/</kbd> to search.</p>
+<noscript><p class="integrity">This dashboard renders its board with JavaScript from the bundled data.js; enable JavaScript to explore the ranked board, model card and farm plans.</p></noscript>
 
 <div class="layout">
   <div class="boardwrap">
     <table aria-label="Ranked pre-token protocols">
       <thead><tr>
-        <th>#</th><th>Protocol</th><th>Category</th><th>TVL</th><th>7d</th><th>Odds</th><th>Expected value</th><th>Verdict</th>
+        <th>#</th><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Launch value</th><th class="num">Odds</th><th class="num">Expected value</th><th>Rank range</th><th class="num">Base EV / hour</th><th>Verdict</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
-    <p id="count" class="note"></p>
-    <div id="lanes" class="lanes"></div>
+    <div id="empty" class="empty" hidden></div>
   </div>
-  <aside id="detail" aria-label="Protocol detail">
-    <p class="note">Select a protocol to see its value waterfall, odds breakdown, size curve and costed farm plan.</p>
-  </aside>
+  <aside id="detail" aria-label="Protocol detail"></aside>
 </div>
 
+<section class="modelsection" aria-label="Model card">
+  <h2>Model card — fitted, held-out validated, fully accounted</h2>
+  <div class="modelgrid">
+    <article class="panel" id="panel-value"></article>
+    <article class="panel" id="panel-odds"></article>
+    <article class="panel" id="panel-accounting"></article>
+    <article class="panel" id="panel-farm"></article>
+  </div>
+  <div id="lanes" class="lanes"></div>
+</section>
+
 <footer>
-  <p><strong>How the expected value works.</strong> Launch value = TVL x 0.30 x momentum x maturity x breadth (momentum from the 7-day TVL change, clamped, weight 0.40; maturity 0.55 to 1.00 over three years since listing; breadth +2% per chain up to eight). Token odds start from the category's live-token base rate in this snapshot, then move with age, size, momentum and chain breadth. Expected value = launch value x token odds. A screening heuristic over the snapshot's own figures, not a prediction and not financial advice.</p>
-  <div id="modelcard" class="modelcard"></div>
-  <p id="meta" class="note"></p>
+  <p><strong>Method in one line.</strong> Launch value = walk-forward-calibrated size curve 10<sup>a + b·log10(TVL)</sup> fitted on live protocols with a market cap (validated by walk-forward AND hash split); token odds = logistic regression fitted on all 758 protocols (groups kept only if they help on the hash holdout); expected value = launch × odds; rank ranges from 200 seeded bootstrap refits of both models. Farm verdicts apply the stated scenario model literally — cash cost $38 ($35 gas/fees over 12 weeks + $3 capital opportunity cost; the $250 position is retained by the farmer, not consumed), 5.5 hours, airdrop pool 7.5% of launch value (typical range 5-10%), capture scenarios 1/20000 conservative / 1/6000 base / 1/2000 optimistic — against a $15/hour opportunity-cost hurdle (the activity is mostly passive monitoring between weekly actions).</p>
+  <p class="note" id="meta"></p>
+  <p class="note">Research only, not financial advice. Points may never convert and any future token can be worth zero. Verify audits and official channels before depositing anywhere.</p>
 </footer>
 
 <script src="../data.js"></script>
