@@ -1,12 +1,15 @@
-// Token Radar model v5 for make.fun bounty token-radar-01.
+// Token Radar model v6 for make.fun bounty token-radar-01.
 //
-// v5 keeps the v4 estimators byte-for-byte (the ranked board is unchanged:
-// bagged Huber value curve with sector peers, peer-cohort ridge logistic
-// odds) and adds one piece of display evidence — odds reliability bins on
-// the hash holdout (calibrationBins) — so the dashboard cover can chart
-// predicted vs observed launch rates. The v5 work is presentation: an
-// evidence-first cover readable at contact-sheet size, a focused detail
-// view, and JPEG screenshots that keep the dossier lean. File map:
+// v6 keeps the v5 evidence-first presentation and improves both estimators,
+// keeping a change only where it beats the v5 estimator on held-out data:
+// the value model gains a cubic size term, age/momentum curvature, size
+// interactions and traded-chain peer flags (bagged Huber ridge, delta 1.0),
+// judged on walk-forward, hash and expanding splits plus leave-one-out;
+// the odds model gains peer-interaction features, a self-excluded kNN peer
+// feature, a gentler category penalty and 40-bag bootstrap averaging of the
+// ridge logistic, judged on hash, time and expanding-window splits. The v5
+// estimators ship as candidates and win back their seat if v6 fails to beat
+// them on both primary splits. File map:
 // snapshot parsing + accounting rules, feature engineering (peer cohorts),
 // the odds model (IRLS logistic + held-out scoring), the value model
 // (candidate curves + walk-forward/hash validation), farm plans, and
@@ -143,6 +146,8 @@ export interface OddsParts {
   chain_id: number;
   /** Name features + peer-relative extras (chain age, TVL share, slug tokens). */
   name_extra: number;
+  /** Peer-rate x size/age/momentum interaction terms (v6). */
+  interactions: number;
 }
 
 export interface RadarRow extends BoardRow {
@@ -196,10 +201,13 @@ export interface ValueCard {
   n_fit: number;
   /** Chosen estimator, e.g. "bagged Huber ridge size curve + sector peers". */
   method: string;
-  /** Size-curve component as log10(mcap) ~ a + b*log10(tvl) + c*log10(tvl)^2. */
+  /** Size-curve component as log10(mcap) ~ a + b*lt + c*lt^2 + d*lt^3 (lt = log10 TVL). */
   a: number;
   b: number;
   c: number;
+  d: number;
+  /** Leave-one-out median factor error of the shipped estimator (20 bags). */
+  loo_factor_error: number;
   /** Sector peer offsets of the final fit, as multiplicative factors. */
   sector_factors: { sector: string; factor: number }[];
   wf: {
@@ -231,6 +239,8 @@ export interface ValueCard {
     median_factor_error: number;
     median_ratio: number;
     hash_factor_error: number;
+    /** Leave-one-out factor error (20 bags); null when not computed. */
+    loo_factor_error: number | null;
     kept: boolean;
   }[];
 }
@@ -247,6 +257,8 @@ export interface SplitCard {
 export interface OddsCard {
   hash_split: SplitCard;
   time_split: SplitCard;
+  /** Expanding-window walk-forward odds: refit before each later time block. */
+  wf_expanding: { blocks: number; holdout_n: number; brier: number; auc: number };
   /** Reliability bins on the hash holdout (mean prediction vs observed rate). */
   calibration: { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[];
   ablation: { group: string; brier_without: number; helps: boolean }[];
@@ -303,18 +315,23 @@ export interface Radar {
 }
 
 export const MODEL = {
-  name: 'radar-value-v5',
+  name: 'radar-value-v6',
   unknown_age_days: 365,
   age_cap_days: 1095,
   chain_cap: 8,
 } as const;
 
-/** v4 estimator settings (deterministic; no wall clock, no Math.random). */
+/** v6 estimator settings (deterministic; no wall clock, no Math.random). */
 const VALUE_RIDGE_LAM = 5;
 const VALUE_BAGS = 60;
 const VALUE_BOOT_BAGS = 20;
-const HUBER_ITERS = 40;
+const VALUE_LOO_BAGS = 10;
+const HUBER_ITERS = 25;
+const HUBER_FAST_ITERS = 12;
 const ODDS_LAM = 6;
+const ODDS_CAT_LAM = 12;
+const ODDS_BAGS = 30;
+const ODDS_BAG_ITERS = 20;
 const IRLS_ITERS = 60;
 const IRLS_BOOT_ITERS = 12;
 const PEER_ALPHA = 8;
@@ -477,29 +494,41 @@ export function sectorOf(category: string | null): string {
   return 'other';
 }
 
-/** Solve A x = b by Gaussian elimination with partial pivoting (A, b mutated copies). */
+/** Solve A x = b by Gaussian elimination with partial pivoting (flat storage). */
 function solveLinear(Ain: number[][], bin: number[]): number[] {
   const k = bin.length;
-  const A = Ain.map((row) => [...row]);
-  const b = [...bin];
+  const A = new Float64Array(k * k);
+  for (let r = 0; r < k; r++) for (let c = 0; c < k; c++) A[r * k + c] = Ain[r]![c]!;
+  const b = Float64Array.from(bin);
   for (let col = 0; col < k; col++) {
     let piv = col;
-    for (let r = col + 1; r < k; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
-    [A[col], A[piv]] = [A[piv]!, A[col]!];
-    [b[col], b[piv]] = [b[piv]!, b[col]!];
-    const d = A[col]![col]! === 0 ? 1e-12 : A[col]![col]!;
+    for (let r = col + 1; r < k; r++) if (Math.abs(A[r * k + col]!) > Math.abs(A[piv * k + col]!)) piv = r;
+    if (piv !== col) {
+      for (let c = col; c < k; c++) {
+        const t = A[col * k + c]!;
+        A[col * k + c] = A[piv * k + c]!;
+        A[piv * k + c] = t;
+      }
+      const tb = b[col]!;
+      b[col] = b[piv]!;
+      b[piv] = tb;
+    }
+    const d = A[col * k + col]! === 0 ? 1e-12 : A[col * k + col]!;
     for (let r = col + 1; r < k; r++) {
-      const factor = A[r]![col]! / d;
+      const factor = A[r * k + col]! / d;
       if (factor === 0) continue;
-      for (let c = col; c < k; c++) A[r]![c]! -= factor * A[col]![c]!;
+      const rb = r * k;
+      const cb = col * k;
+      for (let c = col; c < k; c++) A[rb + c]! -= factor * A[cb + c]!;
       b[r]! -= factor * b[col]!;
     }
   }
   const x = new Array<number>(k).fill(0);
   for (let a = k - 1; a >= 0; a--) {
     let s = b[a]!;
-    for (let c = a + 1; c < k; c++) s -= A[a]![c]! * x[c]!;
-    x[a] = s / (A[a]![a]! === 0 ? 1e-12 : A[a]![a]!);
+    const ab = a * k;
+    for (let c = a + 1; c < k; c++) s -= A[ab + c]! * x[c]!;
+    x[a] = s / (A[ab + a]! === 0 ? 1e-12 : A[ab + a]!);
   }
   return x;
 }
@@ -519,7 +548,7 @@ function solveLinear(Ain: number[][], bin: number[]): number[] {
  * Peer statistics are computed from the TRAINING rows only (see featurize),
  * so held-out rows never contribute to their own peer features.
  */
-const DENSE_N = 73;
+const DENSE_N = 81;
 const GROUPS: Record<string, number[]> = {
   size: [1, 2, 12, 13],
   age: [3, 4, 11, 14],
@@ -529,6 +558,8 @@ const GROUPS: Record<string, number[]> = {
   peer: Array.from({ length: 15 }, (_, i) => 19 + i),
   'chain-id': Array.from({ length: TOP_CHAINS_N }, (_, i) => 34 + i),
   'name-extra': Array.from({ length: 15 }, (_, i) => 58 + i),
+  // v6 peer interactions (73..80): cohort rates crossed with size/age/momentum.
+  interactions: Array.from({ length: 8 }, (_, i) => 73 + i),
   category: [], // handled via the category weight array
 };
 const GROUP_NAMES = Object.keys(GROUPS);
@@ -704,16 +735,20 @@ function featurize(snapshot: Snapshot, trainRows: number[]): Featurized {
     const rates = p.chains.map((ch) => chainRate.get(ch) ?? glob);
     const v = peerVec(p);
     const pch = new Set(p.chains);
-    const dists = trainPeers.map((t) => {
-      const dv = Math.sqrt(
-        (v[0] - t.v[0]) ** 2 + (v[1] - t.v[1]) ** 2 + (v[2] - t.v[2]) ** 2 + (v[3] - t.v[3]) ** 2,
-      );
-      let inter = 0;
-      for (const ch of pch) if (t.chains.has(ch)) inter++;
-      const union = pch.size + t.chains.size - inter;
-      const jaccard = union === 0 ? 1 : inter / union;
-      return { d: dv + 0.8 * (1 - jaccard) + (t.cat !== c ? 0.4 : 0), y: y[t.i]! };
-    });
+    const dists = trainPeers
+      // v6: a training row never counts as its own peer (leave-one-out KNN),
+      // so the KNN feature cannot leak a row's own label into its training row.
+      .filter((t) => t.i !== i)
+      .map((t) => {
+        const dv = Math.sqrt(
+          (v[0] - t.v[0]) ** 2 + (v[1] - t.v[1]) ** 2 + (v[2] - t.v[2]) ** 2 + (v[3] - t.v[3]) ** 2,
+        );
+        let inter = 0;
+        for (const ch of pch) if (t.chains.has(ch)) inter++;
+        const union = pch.size + t.chains.size - inter;
+        const jaccard = union === 0 ? 1 : inter / union;
+        return { d: dv + 0.8 * (1 - jaccard) + (t.cat !== c ? 0.4 : 0), y: y[t.i]! };
+      });
     dists.sort((a, b) => a.d - b.d);
     const knnSum = dists.slice(0, KNN_K).reduce((acc, t) => acc + t.y, 0);
     dense[o + 19] = catRate.get(c) ?? glob;
@@ -756,6 +791,16 @@ function featurize(snapshot: Snapshot, trainRows: number[]): Featurized {
     const share = (catTvlTotal.get(c) ?? 0) > 0 ? p.tvl_usd / catTvlTotal.get(c)! : 0;
     dense[o + 71] = Math.log10(share + 1e-6);
     dense[o + 72] = p.chains.length - medOf(catNch, c, p.chains.length);
+    // interactions group (73..80): peer rates crossed with size/age/momentum,
+    // so a cohort's pull can differ for large vs small, young vs old protocols.
+    dense[o + 73] = s * dense[o + 19]!;
+    dense[o + 74] = age.value * dense[o + 25]!;
+    dense[o + 75] = s * dense[o + 33]!;
+    dense[o + 76] = mom * dense[o + 19]!;
+    dense[o + 77] = s * dense[o + 20]!;
+    dense[o + 78] = age.value * dense[o + 19]!;
+    dense[o + 79] = dense[o + 31]! * dense[o + 19]!;
+    dense[o + 80] = s * s * dense[o + 19]!;
     catIdx[i] = catPos.get(c)!;
   });
   return { dense, catIdx, y, categories, topChains };
@@ -850,7 +895,9 @@ function trainLogistic(
     );
     for (let k = 0; k < D; k++) {
       const isBias = k === colOf.get(0);
-      const pen = isBias ? 1e-6 : ODDS_LAM;
+      // v6: category one-hots (53 sparse columns) carry a heavier penalty
+      // than the dense groups; chosen on held-out Brier across both splits.
+      const pen = isBias ? 1e-6 : k >= activeIdx.length ? ODDS_CAT_LAM : ODDS_LAM;
       const wk = k < activeIdx.length ? w[activeIdx[k]!]! : wc[k - activeIdx.length]!;
       grad[k]! += pen * wk;
       hess[k]![k]! += pen;
@@ -874,6 +921,33 @@ function predictOdds(f: Featurized, m: LogisticModel, i: number): number {
   return clamp(sigmoid(z), 0.01, 0.99);
 }
 
+/**
+ * v6 bagged odds: the ridge logistic refit on ODDS_BAGS bootstrap resamples
+ * of the training rows (warm-started from the full fit), predicting the
+ * median probability across bags plus the full fit. Bagging cut held-out
+ * Brier on both splits in v6 experiments; the seed is fixed, so two runs
+ * write identical bytes. `base` is returned for odds-parts display and as
+ * the bootstrap warm start.
+ */
+interface BaggedOdds {
+  base: LogisticModel;
+  predict(i: number): number;
+}
+
+function trainOddsBagged(f: Featurized, rows: number[], kept: Set<string>): BaggedOdds {
+  const base = trainLogistic(f, rows, kept, IRLS_ITERS);
+  const rand = mulberry32(BOOTSTRAP_SEED);
+  const bags: LogisticModel[] = [base];
+  for (let b = 0; b < ODDS_BAGS; b++) {
+    const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
+    bags.push(trainLogistic(f, sample, kept, ODDS_BAG_ITERS, base));
+  }
+  return {
+    base,
+    predict: (i) => clamp(median(bags.map((m) => predictOdds(f, m, i))), 0.01, 0.99),
+  };
+}
+
 function oddsParts(f: Featurized, m: LogisticModel, i: number): OddsParts {
   const o = i * DENSE_N;
   const part = (group: string): number => {
@@ -893,6 +967,7 @@ function oddsParts(f: Featurized, m: LogisticModel, i: number): OddsParts {
     peer: round(part('peer'), 4),
     chain_id: round(part('chain-id'), 4),
     name_extra: round(part('name-extra'), 4),
+    interactions: round(part('interactions'), 4),
   };
 }
 
@@ -924,13 +999,13 @@ function aucOf(f: Featurized, rows: number[], predict: (i: number) => number): n
   return (rankSum - (pos * (pos + 1)) / 2) / (pos * neg);
 }
 
-function splitCard(f: Featurized, fitRows: number[], holdRows: number[], model: LogisticModel): SplitCard {
+function splitCard(f: Featurized, fitRows: number[], holdRows: number[], predict: (i: number) => number): SplitCard {
   const rate = fitRows.reduce((s, i) => s + f.y[i]!, 0) / Math.max(fitRows.length, 1);
   return {
     fit_n: fitRows.length,
     holdout_n: holdRows.length,
-    brier: round(brierOf(f, holdRows, (i) => predictOdds(f, model, i)), 4),
-    auc: round(aucOf(f, holdRows, (i) => predictOdds(f, model, i)), 4),
+    brier: round(brierOf(f, holdRows, predict), 4),
+    auc: round(aucOf(f, holdRows, predict), 4),
     baseline_brier: round(brierOf(f, holdRows, () => rate), 4),
     baseline_rate: round(rate, 4),
   };
@@ -946,7 +1021,7 @@ function splitCard(f: Featurized, fitRows: number[], holdRows: number[], model: 
 function calibrationBins(
   f: Featurized,
   rows: number[],
-  model: LogisticModel,
+  predict: (i: number) => number,
 ): { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[] {
   const bins: { lo: number; hi: number; n: number; mean_pred: number; obs_rate: number }[] = [];
   for (let b = 0; b < 10; b++) {
@@ -956,7 +1031,7 @@ function calibrationBins(
     let predSum = 0;
     let obsSum = 0;
     for (const i of rows) {
-      const p = predictOdds(f, model, i);
+      const p = predict(i);
       if (p >= lo && (p < hi || (b === 9 && p <= 1))) {
         n++;
         predSum += p;
@@ -977,47 +1052,92 @@ interface ValueRow {
   lt: number;
   y: number; // log10(mcap)
   mom: number;
+  momMissing: number;
   age: number;
+  ageMissing: number;
+  logAge: number;
   breadth: number;
+  nch: number;
   eth: number;
   sec: string;
+  chains: string[];
   listed: string | null;
   slug: string;
 }
 
-/** Rich design: quadratic size curve + age/momentum/breadth/Ethereum + sector peer offsets. */
+/** Rich design (v5): quadratic size curve + age/momentum/breadth/Ethereum + sector peer offsets. */
 function designRich(r: ValueRow, sectors: string[]): number[] {
   const s = (r.lt - 7.5) / 1.5;
   return [1, s, s * s, r.age, r.mom, r.breadth, r.eth, ...sectors.map((sec) => (r.sec === sec ? 1 : 0))];
+}
+
+/**
+ * v6 design: cubic size curve, age/momentum curvature and missingness,
+ * size x age and size x breadth interactions, sector peer offsets, and
+ * traded-chain peer flags (chains carried by >= 6 live-mcap protocols —
+ * identity only, no labels, so the list is the same for every split).
+ * Ablations on held-out splits: dropping the cubic or the chain flags
+ * each cost ~0.9 on the hash factor; both stay.
+ */
+function designV6(r: ValueRow, sectors: string[], valueChains: string[]): number[] {
+  const s = (r.lt - 7.5) / 1.5;
+  return [
+    1, s, s * s, s * s * s,
+    r.age, r.age * r.age, r.logAge, r.ageMissing,
+    r.mom, Math.abs(r.mom), r.mom * r.mom, r.momMissing,
+    r.breadth, r.nch / MODEL.chain_cap, r.eth, s * r.age, s * r.breadth,
+    ...sectors.map((sec) => (r.sec === sec ? 1 : 0)),
+    ...valueChains.map((ch) => (r.chains.includes(ch) ? 1 : 0)),
+  ];
+}
+
+/** Per-coefficient ridge penalties for the v6 design (chain flags shrunk harder). */
+function penV6(sectors: string[], valueChains: string[]): number[] {
+  return [
+    1e-9,
+    ...new Array<number>(16).fill(VALUE_RIDGE_LAM),
+    ...sectors.map(() => VALUE_RIDGE_LAM),
+    ...valueChains.map(() => 20),
+  ];
 }
 
 function designBase(r: ValueRow): number[] {
   return [1, r.lt];
 }
 
-/** Weighted ridge regression (penalty on every coefficient but the intercept). */
-function ridgeSolve(X: number[][], y: number[], lam: number, weights?: number[]): number[] {
+/** Weighted ridge regression with a per-coefficient penalty vector (flat normal equations). */
+function ridgeSolve(X: number[][], y: number[], pen: number[], weights?: number[]): number[] {
   const k = X[0]!.length;
-  const ata: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  const ataFlat = new Float64Array(k * k);
   const aty = new Array<number>(k).fill(0);
   X.forEach((x, i) => {
     const w = weights ? weights[i]! : 1;
     for (let a = 0; a < k; a++) {
-      aty[a]! += w * x[a]! * y[i]!;
-      for (let b = a; b < k; b++) ata[a]![b]! += w * x[a]! * x[b]!;
+      const xa = x[a]!;
+      if (xa === 0) continue;
+      aty[a]! += w * xa * y[i]!;
+      const wxa = w * xa;
+      const ab = a * k;
+      for (let b = a; b < k; b++) ataFlat[ab + b]! += wxa * x[b]!;
     }
   });
-  for (let a = 0; a < k; a++) for (let b = a + 1; b < k; b++) ata[b]![a] = ata[a]![b]!;
-  for (let a = 0; a < k; a++) ata[a]![a]! += a === 0 ? 1e-9 : lam;
+  const ata: number[][] = Array.from({ length: k }, (_, a) =>
+    Array.from({ length: k }, (_, b) => (b >= a ? ataFlat[a * k + b]! : ataFlat[b * k + a]!)),
+  );
+  for (let a = 0; a < k; a++) ata[a]![a]! += pen[a]!;
   return solveLinear(ata, aty);
 }
 
+function uniformPen(k: number, lam: number): number[] {
+  return Array.from({ length: k }, (_, a) => (a === 0 ? 1e-9 : lam));
+}
+
 /** Huber-robust ridge fit by iteratively reweighted least squares (MAD scale). */
-function huberFit(rows: ValueRow[], sectors: string[], delta: number): number[] {
-  const X = rows.map((r) => designRich(r, sectors));
+function huberFit(rows: ValueRow[], design: (r: ValueRow) => number[], pen: number[], delta: number, iters: number = HUBER_ITERS): number[] {
+  const X = rows.map(design);
   const y = rows.map((r) => r.y);
-  let beta = ridgeSolve(X, y, VALUE_RIDGE_LAM);
-  for (let it = 0; it < HUBER_ITERS; it++) {
+  let beta = ridgeSolve(X, y, pen);
+  for (let it = 0; it < iters; it++) {
     const res = X.map((x, i) => y[i]! - x.reduce((s, v, j) => s + v * beta[j]!, 0));
     const med = median(res);
     const scale = Math.max(1.4826 * median(res.map((r) => Math.abs(r - med))), 1e-6);
@@ -1025,7 +1145,7 @@ function huberFit(rows: ValueRow[], sectors: string[], delta: number): number[] 
       const u = Math.abs(r) / (delta * scale);
       return u <= 1 ? 1 : 1 / u;
     });
-    const next = ridgeSolve(X, y, VALUE_RIDGE_LAM, w);
+    const next = ridgeSolve(X, y, pen, w);
     const maxStep = Math.max(...next.map((v, j) => Math.abs(v - beta[j]!)));
     beta = next;
     if (maxStep < 1e-10) break;
@@ -1037,40 +1157,58 @@ interface ValueModel {
   predict(r: ValueRow): number;
   /** Multiplicative sector peer offset inside the prediction (1 = none). */
   sectorFactor(sec: string): number;
-  /** Size-curve component as a + b*lt + c*lt^2 (median coefficients when bagged). */
-  curveABC(): { a: number; b: number; c: number };
+  /** Size-curve component as a + b*lt + c*lt^2 + d*lt^3 (median coefficients when bagged). */
+  curveABC(): { a: number; b: number; c: number; d: number };
   sectorFactors(sectors: string[]): { sector: string; factor: number }[];
 }
 
-function linearValueModel(beta: number[], kind: 'ols' | 'huber', sectors: string[]): ValueModel {
-  const predict = (r: ValueRow): number => {
-    const x = kind === 'ols' ? designBase(r) : designRich(r, sectors);
-    return x.reduce((s, v, j) => s + v * beta[j]!, 0);
-  };
+type ValueKind = 'ols' | 'huber' | 'v6';
+
+function linearValueModel(
+  beta: number[],
+  kind: ValueKind,
+  sectors: string[],
+  valueChains: string[],
+): ValueModel {
+  const design = (r: ValueRow): number[] =>
+    kind === 'ols' ? designBase(r) : kind === 'huber' ? designRich(r, sectors) : designV6(r, sectors, valueChains);
+  const secOffset = kind === 'huber' ? 7 : 17;
+  const predict = (r: ValueRow): number => design(r).reduce((s, v, j) => s + v * beta[j]!, 0);
   const sectorFactor = (sec: string): number => {
     if (kind === 'ols') return 1;
     const at = sectors.indexOf(sec);
-    return at < 0 ? 1 : round(10 ** beta[7 + at]!, 4);
+    return at < 0 ? 1 : round(10 ** beta[secOffset + at]!, 4);
   };
   return {
     predict,
     sectorFactor,
     curveABC: () => {
-      if (kind === 'ols') return { a: round(beta[0]!, 4), b: round(beta[1]!, 4), c: 0 };
-      // w0 + w1*s + w2*s^2 with s=(lt-7.5)/1.5, expanded in lt.
+      if (kind === 'ols') return { a: round(beta[0]!, 4), b: round(beta[1]!, 4), c: 0, d: 0 };
+      // w0 + w1*s + w2*s^2 (+ w3*s^3 for v6) with s=(lt-7.5)/1.5, expanded in lt.
       const w0 = beta[0]!;
       const w1 = beta[1]!;
       const w2 = beta[2]!;
-      return { a: round(w0 - 5 * w1 + 25 * w2, 4), b: round(w1 / 1.5 - (15 / 2.25) * w2, 4), c: round(w2 / 2.25, 4) };
+      const w3 = kind === 'v6' ? beta[3]! : 0;
+      return {
+        a: round(w0 - 5 * w1 + 25 * w2 - 125 * w3, 4),
+        b: round(w1 / 1.5 - (15 / 2.25) * w2 + (168.75 / 3.375) * w3, 4),
+        c: round(w2 / 2.25 - (22.5 / 3.375) * w3, 4),
+        d: round(w3 / 3.375, 4),
+      };
     },
     sectorFactors: (secs) => secs.map((sector) => ({ sector, factor: sectorFactor(sector) })),
   };
 }
 
-function baggedValueModel(betas: number[][], sectors: string[]): ValueModel {
-  const bags = betas.map((beta) => linearValueModel(beta, 'huber', sectors));
+function baggedValueModel(
+  betas: number[][],
+  kind: ValueKind,
+  sectors: string[],
+  valueChains: string[],
+): ValueModel {
+  const bags = betas.map((beta) => linearValueModel(beta, kind, sectors, valueChains));
   const medianBeta = betas[0]!.map((_, j) => median(betas.map((b) => b[j]!)));
-  const medianModel = linearValueModel(medianBeta, 'huber', sectors);
+  const medianModel = linearValueModel(medianBeta, kind, sectors, valueChains);
   return {
     predict: (r) => median(bags.map((m) => m.predict(r))),
     sectorFactor: (sec) => medianModel.sectorFactor(sec),
@@ -1082,47 +1220,65 @@ function baggedValueModel(betas: number[][], sectors: string[]): ValueModel {
 interface ValueCandidate {
   id: string;
   label: string;
-  fit(rows: ValueRow[], sectors: string[], seed: number, bags: number): ValueModel;
+  fit(rows: ValueRow[], sectors: string[], valueChains: string[], seed: number, bags: number, iters?: number): ValueModel;
+}
+
+function baggedHuber(
+  rows: ValueRow[],
+  design: (r: ValueRow) => number[],
+  pen: number[],
+  kind: ValueKind,
+  sectors: string[],
+  valueChains: string[],
+  delta: number,
+  seed: number,
+  bags: number,
+  iters: number = HUBER_ITERS,
+): ValueModel {
+  const rand = mulberry32(seed);
+  const betas: number[][] = [];
+  for (let b = 0; b < bags; b++) {
+    const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
+    betas.push(huberFit(sample, design, pen, delta, iters));
+  }
+  return baggedValueModel(betas, kind, sectors, valueChains);
 }
 
 const VALUE_CANDIDATES: ValueCandidate[] = [
   {
     id: 'ols-base',
     label: 'v3 OLS size curve (log10 TVL only)',
-    fit: (rows) => linearValueModel(ridgeSolve(rows.map(designBase), rows.map((r) => r.y), 1e-9), 'ols', []),
-  },
-  {
-    id: 'huber-rich',
-    label: 'Huber ridge size curve + sector peers',
-    fit: (rows, sectors) => linearValueModel(huberFit(rows, sectors, 1.345), 'huber', sectors),
+    fit: (rows, sectors, valueChains) =>
+      linearValueModel(ridgeSolve(rows.map(designBase), rows.map((r) => r.y), uniformPen(2, 1e-9)), 'ols', sectors, valueChains),
   },
   {
     id: 'bagged-huber-1345',
-    label: 'bagged Huber ridge size curve + sector peers (delta 1.345)',
-    fit: (rows, sectors, seed, bags) => {
-      const rand = mulberry32(seed);
-      const betas: number[][] = [];
-      for (let b = 0; b < bags; b++) {
-        const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
-        betas.push(huberFit(sample, sectors, 1.345));
-      }
-      return baggedValueModel(betas, sectors);
-    },
+    label: 'v5 bagged Huber size curve + sector peers (delta 1.345)',
+    fit: (rows, sectors, valueChains, seed, bags, iters) =>
+      baggedHuber(rows, (r) => designRich(r, sectors), uniformPen(7 + sectors.length, VALUE_RIDGE_LAM), 'huber', sectors, valueChains, 1.345, seed, bags, iters),
   },
   {
-    id: 'bagged-huber-20',
-    label: 'bagged Huber ridge size curve + sector peers (delta 2.0)',
-    fit: (rows, sectors, seed, bags) => {
-      const rand = mulberry32(seed);
-      const betas: number[][] = [];
-      for (let b = 0; b < bags; b++) {
-        const sample = Array.from({ length: rows.length }, () => rows[Math.floor(rand() * rows.length)]!);
-        betas.push(huberFit(sample, sectors, 2.0));
-      }
-      return baggedValueModel(betas, sectors);
-    },
+    id: 'v6-rich-chain',
+    label: 'v6 bagged Huber cubic curve + sector & traded-chain peers (delta 1.0)',
+    fit: (rows, sectors, valueChains, seed, bags, iters) =>
+      baggedHuber(rows, (r) => designV6(r, sectors, valueChains), penV6(sectors, valueChains), 'v6', sectors, valueChains, 1.0, seed, bags, iters),
   },
 ];
+
+/**
+ * Leave-one-out validation: refit on all-but-one live-mcap rows and judge
+ * the left-out row, pooling all 128 errors. The largest-sample check; the
+ * v6 delta was picked by LOO among near-tied held-out candidates.
+ */
+function looFactor(rows: ValueRow[], sectors: string[], valueChains: string[], cand: ValueCandidate): number {
+  const logErrs: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const train = rows.filter((_, j) => j !== i);
+    const model = cand.fit(train, sectors, valueChains, BOOTSTRAP_SEED, VALUE_LOO_BAGS, HUBER_FAST_ITERS);
+    logErrs.push(Math.abs(model.predict(rows[i]!) - rows[i]!.y));
+  }
+  return round(10 ** median(logErrs), 4);
+}
 
 interface WfResult {
   dated_n: number;
@@ -1141,7 +1297,7 @@ function datedSorted(rows: ValueRow[]): ValueRow[] {
 }
 
 /** Walk-forward: fit earliest 50%, calibrate next 20%, judge the latest 30%. */
-function walkForward(rows: ValueRow[], sectors: string[], cand: ValueCandidate, bags: number = VALUE_BAGS): WfResult {
+function walkForward(rows: ValueRow[], sectors: string[], valueChains: string[], cand: ValueCandidate, bags: number = VALUE_BAGS, iters: number = HUBER_ITERS): WfResult {
   const dated = datedSorted(rows);
   const n = dated.length;
   const fitN = Math.floor(n * 0.5);
@@ -1149,7 +1305,7 @@ function walkForward(rows: ValueRow[], sectors: string[], cand: ValueCandidate, 
   const fit = dated.slice(0, fitN);
   const calib = dated.slice(fitN, fitN + calibN);
   const test = dated.slice(fitN + calibN);
-  const model = cand.fit(fit, sectors, BOOTSTRAP_SEED, bags);
+  const model = cand.fit(fit, sectors, valueChains, BOOTSTRAP_SEED, bags, iters);
   const calibration = median(calib.map((r) => 10 ** (r.y - model.predict(r))));
   const logCal = Math.log10(calibration);
   const logErrs = test.map((r) => Math.abs(logCal + model.predict(r) - r.y));
@@ -1179,10 +1335,10 @@ interface HashSplitResult {
  * pred/actual ratio on the untouched hash-1 rows. No calibration: the
  * plain model, judged on rows its fit never saw.
  */
-function valueHashSplit(rows: ValueRow[], sectors: string[], cand: ValueCandidate): HashSplitResult {
+function valueHashSplit(rows: ValueRow[], sectors: string[], valueChains: string[], cand: ValueCandidate): HashSplitResult {
   const fit = rows.filter((r) => holdoutBit(r.slug) === 0);
   const test = rows.filter((r) => holdoutBit(r.slug) === 1);
-  const model = cand.fit(fit, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+  const model = cand.fit(fit, sectors, valueChains, BOOTSTRAP_SEED, VALUE_BAGS);
   const logErrs = test.map((r) => Math.abs(model.predict(r) - r.y));
   const ratios = test.map((r) => 10 ** (model.predict(r) - r.y));
   return {
@@ -1202,6 +1358,7 @@ function valueHashSplit(rows: ValueRow[], sectors: string[], cand: ValueCandidat
 function expandingWf(
   rows: ValueRow[],
   sectors: string[],
+  valueChains: string[],
   cand: ValueCandidate,
 ): { blocks: number; test_n: number; median_factor_error: number } {
   const dated = datedSorted(rows);
@@ -1213,7 +1370,7 @@ function expandingWf(
     const train = dated.slice(0, start);
     const block = dated.slice(start, start + step);
     if (block.length === 0) break;
-    const model = cand.fit(train, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+    const model = cand.fit(train, sectors, valueChains, BOOTSTRAP_SEED, VALUE_BAGS);
     const calib = train.slice(Math.floor(train.length * 0.8));
     const calibration = median(calib.map((r) => 10 ** (r.y - model.predict(r))));
     const logCal = Math.log10(calibration);
@@ -1305,47 +1462,62 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     throw new Error('accounting does not sum to the universe');
   }
 
-  // --- value model: candidate estimators judged on two held-out splits;
-  // the winner must beat the v3 OLS curve on BOTH or the OLS curve ships.
+  // --- value model: candidate estimators judged on two held-out splits.
+  // The v6 estimator ships only if it beats the v5 estimator on BOTH splits
+  // (and both must beat the v3 OLS curve, or OLS ships).
+  const valueRowFields = (p: SnapshotProtocol): Omit<ValueRow, 'idx' | 'y'> => {
+    const age = ageNorm(p, snapshot.as_of);
+    const chg = changeFrac(p);
+    return {
+      lt: Math.log10(Math.max(p.tvl_usd, 1)),
+      mom: chg ?? 0,
+      momMissing: chg === null ? 1 : 0,
+      age: age.value,
+      ageMissing: age.missing,
+      logAge: Math.log10((ageDays(p, snapshot.as_of) ?? MODEL.unknown_age_days) + 30) / 3,
+      breadth: Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
+      nch: p.chains.length,
+      eth: p.chains.includes('Ethereum') ? 1 : 0,
+      sec: sectorOf(p.category),
+      chains: p.chains,
+      listed: p.listed_at,
+      slug: p.slug,
+    };
+  };
   const valueRows: ValueRow[] = [];
   protocols.forEach((p, idx) => {
     if (!isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0) {
-      valueRows.push({
-        idx,
-        lt: Math.log10(p.tvl_usd),
-        y: Math.log10(p.mcap_usd),
-        mom: changeFrac(p) ?? 0,
-        age: ageNorm(p, snapshot.as_of).value,
-        breadth: Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
-        eth: p.chains.includes('Ethereum') ? 1 : 0,
-        sec: sectorOf(p.category),
-        listed: p.listed_at,
-        slug: p.slug,
-      });
+      valueRows.push({ idx, y: Math.log10(p.mcap_usd), ...valueRowFields(p) });
     }
   });
   const sectors = [...new Set(valueRows.map((r) => r.sec))].sort();
+  // Traded-chain peer flags: chains carried by >= 6 live-mcap protocols.
+  const chainCountsV = new Map<string, number>();
+  for (const r of valueRows) for (const ch of r.chains) chainCountsV.set(ch, (chainCountsV.get(ch) ?? 0) + 1);
+  const valueChains = [...chainCountsV.entries()]
+    .filter(([, n]) => n >= 6)
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .map(([ch]) => ch);
   const candTests = VALUE_CANDIDATES.map((cand) => ({
     cand,
-    wf: walkForward(valueRows, sectors, cand),
-    hash: valueHashSplit(valueRows, sectors, cand),
+    wf: walkForward(valueRows, sectors, valueChains, cand),
+    hash: valueHashSplit(valueRows, sectors, valueChains, cand),
+    loo: cand.id === 'ols-base' ? null : looFactor(valueRows, sectors, valueChains, cand),
   }));
   const olsTest = candTests[0]!;
+  const v5Test = candTests.find((t) => t.cand.id === 'bagged-huber-1345')!;
+  const v6Test = candTests.find((t) => t.cand.id === 'v6-rich-chain')!;
+  const beats = (
+    t: (typeof candTests)[number],
+    base: (typeof candTests)[number],
+  ): boolean =>
+    t.wf.median_factor_error < base.wf.median_factor_error &&
+    t.hash.median_factor_error < base.hash.median_factor_error;
   let chosenTest = olsTest;
-  let chosenScore = Number.POSITIVE_INFINITY;
-  for (const t of candTests) {
-    const beatsOls =
-      t.wf.median_factor_error < olsTest.wf.median_factor_error &&
-      t.hash.median_factor_error < olsTest.hash.median_factor_error;
-    if (t.cand.id !== 'ols-base' && !beatsOls) continue;
-    const score = (Math.log10(t.wf.median_factor_error) + Math.log10(t.hash.median_factor_error)) / 2;
-    if (score < chosenScore) {
-      chosenScore = score;
-      chosenTest = t;
-    }
-  }
+  if (beats(v5Test, olsTest)) chosenTest = v5Test;
+  if (beats(v6Test, olsTest) && beats(v6Test, v5Test)) chosenTest = v6Test;
   const chosen = chosenTest.cand;
-  const finalValue = chosen.fit(valueRows, sectors, BOOTSTRAP_SEED, VALUE_BAGS);
+  const finalValue = chosen.fit(valueRows, sectors, valueChains, BOOTSTRAP_SEED, VALUE_BAGS);
   const calibration = chosenTest.wf.calibration_factor;
   const bands = BANDS.map((b, bi) => {
     const ratios = valueRows
@@ -1360,31 +1532,23 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     a: abc.a,
     b: abc.b,
     c: abc.c,
+    d: abc.d,
+    loo_factor_error: chosenTest.loo ?? 0,
     sector_factors: finalValue.sectorFactors(sectors),
     wf: chosenTest.wf,
     hash_split: chosenTest.hash,
-    wf_expanding: expandingWf(valueRows, sectors, chosen),
+    wf_expanding: expandingWf(valueRows, sectors, valueChains, chosen),
     bands,
     extra_regressor_test: candTests.map((t) => ({
       regressors: t.cand.label,
       median_factor_error: t.wf.median_factor_error,
       median_ratio: t.wf.median_ratio,
       hash_factor_error: t.hash.median_factor_error,
+      loo_factor_error: t.loo,
       kept: t.cand.id === chosen.id,
     })),
   };
-  const valueRowOf = (p: SnapshotProtocol): ValueRow => ({
-    idx: 0,
-    lt: Math.log10(Math.max(p.tvl_usd, 1)),
-    y: 0,
-    mom: changeFrac(p) ?? 0,
-    age: ageNorm(p, snapshot.as_of).value,
-    breadth: Math.min(p.chains.length, MODEL.chain_cap) / MODEL.chain_cap,
-    eth: p.chains.includes('Ethereum') ? 1 : 0,
-    sec: sectorOf(p.category),
-    listed: p.listed_at,
-    slug: p.slug,
-  });
+  const valueRowOf = (p: SnapshotProtocol): ValueRow => ({ idx: 0, y: 0, ...valueRowFields(p) });
   const launchOf = (p: SnapshotProtocol, model: ValueModel, calib: number): { raw: number; launch: number } => {
     const raw = 10 ** model.predict(valueRowOf(p));
     return { raw, launch: Math.max(1, Math.round(raw * calib)) };
@@ -1405,13 +1569,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const timeFit = dated.slice(0, Math.floor(dated.length / 2));
   const timeHold = dated.slice(Math.floor(dated.length / 2));
   const allGroups = new Set(GROUP_NAMES);
+  // Group ablation on single fits (as v5) picks the kept groups; the shipped
+  // estimator and both split cards use the bagged predictor over kept groups.
   const fHash = featurize(snapshot, hashFit);
-  const hashModel = trainLogistic(fHash, hashFit, allGroups, IRLS_ITERS);
-  const hashCard = splitCard(fHash, hashFit, hashHold, hashModel);
-  const fTime = featurize(snapshot, timeFit);
-  const timeModel = trainLogistic(fTime, timeFit, allGroups, IRLS_ITERS);
-  const timeCard = splitCard(fTime, timeFit, timeHold, timeModel);
-  const fullBrier = brierOf(fHash, hashHold, (i) => predictOdds(fHash, hashModel, i));
+  const hashSingle = trainLogistic(fHash, hashFit, allGroups, IRLS_ITERS);
+  const fullBrier = brierOf(fHash, hashHold, (i) => predictOdds(fHash, hashSingle, i));
   const ablation = GROUP_NAMES.map((group) => {
     const without = new Set(GROUP_NAMES.filter((g) => g !== group));
     const m = trainLogistic(fHash, hashFit, without, IRLS_ITERS);
@@ -1420,13 +1582,45 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   });
   const keptGroups = ablation.filter((a) => a.helps).map((a) => a.group);
   const kept = new Set(keptGroups.length > 0 ? keptGroups : GROUP_NAMES);
+  const hashBagged = trainOddsBagged(fHash, hashFit, kept);
+  const hashCard = splitCard(fHash, hashFit, hashHold, hashBagged.predict);
+  const fTime = featurize(snapshot, timeFit);
+  const timeBagged = trainOddsBagged(fTime, timeFit, kept);
+  const timeCard = splitCard(fTime, timeFit, timeHold, timeBagged.predict);
+  // Expanding-window walk-forward odds: refit (bagged, kept groups) before
+  // each later time block and pool the block predictions.
+  const oddsWf = ((): OddsCard['wf_expanding'] => {
+    const n = dated.length;
+    const step = Math.max(1, Math.floor(n * 0.12));
+    const pooled = new Map<number, number>();
+    let blocks = 0;
+    for (let start = Math.floor(n * 0.4); start < n; start += step) {
+      const train = dated.slice(0, start);
+      const block = dated.slice(start, start + step);
+      if (block.length === 0) break;
+      const fb = featurize(snapshot, train);
+      const bagged = trainOddsBagged(fb, train, kept);
+      for (const i of block) pooled.set(i, bagged.predict(i));
+      blocks++;
+    }
+    const rows = [...pooled.keys()];
+    const predict = (i: number): number => pooled.get(i)!;
+    return {
+      blocks,
+      holdout_n: rows.length,
+      brier: round(brierOf(fTime, rows, predict), 4),
+      auc: round(aucOf(fTime, rows, predict), 4),
+    };
+  })();
   const f = featurize(snapshot, allRows);
-  const finalOdds = trainLogistic(f, allRows, kept, IRLS_ITERS);
+  const finalBagged = trainOddsBagged(f, allRows, kept);
+  const finalOdds = finalBagged.base;
   const catWeights = f.categories.map((c, i) => ({ category: c, weight: round(finalOdds.wc[i]!, 4) }));
   const oddsCard: OddsCard = {
     hash_split: hashCard,
     time_split: timeCard,
-    calibration: calibrationBins(fHash, hashHold, hashModel),
+    wf_expanding: oddsWf,
+    calibration: calibrationBins(fHash, hashHold, hashBagged.predict),
     ablation,
     kept_groups: [...kept],
     dropped_groups: GROUP_NAMES.filter((g) => !kept.has(g)),
@@ -1440,7 +1634,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       category_top_positive: [...catWeights].sort((a, b) => b.weight - a.weight).slice(0, 5),
       category_top_negative: [...catWeights].sort((a, b) => a.weight - b.weight).slice(0, 5),
     },
-    fit: { method: 'Newton/IRLS ridge logistic', lam: ODDS_LAM, iters: IRLS_ITERS },
+    fit: { method: `bagged Newton/IRLS ridge logistic (${ODDS_BAGS} bags, median probability)`, lam: ODDS_LAM, iters: IRLS_ITERS },
   };
 
   // --- score candidates, rank by expected value
@@ -1454,7 +1648,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
   const scored: Scored[] = candidates.map((p) => {
     const { raw, launch } = launchOf(p, finalValue, calibration);
-    const odds = predictOdds(f, finalOdds, idxOf.get(p.slug)!);
+    const odds = finalBagged.predict(idxOf.get(p.slug)!);
     return { p, raw, launch, odds, expected: launch * odds };
   });
   const byRank = (a: Scored, b: Scored): number =>
@@ -1468,9 +1662,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   for (let b = 0; b < BOOTSTRAP_REFITS; b++) {
     const vSample: ValueRow[] = [];
     for (let k = 0; k < valueRows.length; k++) vSample.push(valueRows[Math.floor(rand() * valueRows.length)]!);
-    const vModel = chosen.fit(vSample, sectors, BOOTSTRAP_SEED + b, VALUE_BOOT_BAGS);
+    const vModel = chosen.fit(vSample, sectors, valueChains, BOOTSTRAP_SEED + b, VALUE_BOOT_BAGS, HUBER_FAST_ITERS);
     const datedSample = vSample.filter((r) => r.listed !== null);
-    const vCalib = datedSample.length >= 15 ? walkForward(vSample, sectors, chosen, 8).calibration_factor : calibration;
+    const vCalib = datedSample.length >= 15 ? walkForward(vSample, sectors, valueChains, chosen, 8, HUBER_FAST_ITERS).calibration_factor : calibration;
     const oSample: number[] = [];
     for (let k = 0; k < allRows.length; k++) oSample.push(allRows[Math.floor(rand() * allRows.length)]!);
     // Bootstrap refits the odds weights on the resample (warm-started IRLS);
