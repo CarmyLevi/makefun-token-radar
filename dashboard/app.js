@@ -1,20 +1,20 @@
-// Token Radar v4 dashboard: renders window.RADAR (written by main.ts as
-// data.js beside dashboard/). Static and offline: no network calls anywhere.
+// Token Radar v5 dashboard: renders window.RADAR (data.js, written by
+// main.ts). Static and offline: no network calls anywhere.
 //
-// The cover leads with evidence, not adjectives: every number in the hero
-// strip, the model cards and the model section is computed by lib/model.ts
-// from the sealed snapshot at build time — the winning value estimator's
-// coefficients and sector peer offsets, walk-forward and expanding-window
-// errors, held-out Brier/AUC on two splits, group ablation, full
-// 758-protocol accounting, 200 bootstrap refits. The board ranks all 209
-// candidates by expected value (launch value x token odds) with bootstrap
-// rank ranges and hurdle verdicts; the detail panel decomposes each row's
-// value, odds (including its peer-cohort contribution), uncertainty and
-// farm economics.
+// v5 is a presentation release over the v4 models (board unchanged). The
+// first screen is an evidence cover built to stay readable when shrunk:
+// four headline tiles (value held-out errors — expanding walk-forward
+// labelled beside the stricter splits; odds Brier/AUC on two splits; the
+// 758 accounting as a stacked bar; farm verdict counts), the board's top
+// 5 with each EV decomposed as launch x odds, and two charts (odds
+// reliability bins on the hash holdout; fitted size curve over all 209
+// candidates). Every number is computed by lib/model.ts at build time.
+// Below: model cards, the full searchable board, per-protocol detail
+// decompositions, and the model card (candidates, sectors, ablation).
 //
-// Deep links (query params, hash also accepted): ?detail=<slug> opens a
-// protocol detail, ?verdict=FARM / ?q= / ?cat= / ?watch=1 / ?sort= preset
-// the filters. With no params, the rank-1 protocol's detail is pre-rendered.
+// Deep links: ?detail=<slug> opens the wide focused detail; ?verdict= /
+// ?q= / ?cat= / ?watch=1 / ?sort= preset filters (a verdict filter
+// raises a scenario banner and enlarges rows). No params: cover first.
 (function () {
   'use strict';
   var DATA = window.RADAR;
@@ -60,20 +60,11 @@
 
   // ------------------------------------------------------------------ hero
   function renderHero() {
-    var v = mc.value;
-    var o = mc.odds;
     var acc = mc.accounting;
     document.getElementById('hero-meta').innerHTML =
       'Snapshot <b>' + esc(DATA.as_of) + '</b><br>' +
       'Watchlist floor <b>' + fmtUsd(DATA.floor_usd) + '</b> TVL<br>' +
       'Model <b>' + esc(DATA.model.name) + '</b>';
-    document.getElementById('evidence').innerHTML =
-      '<div class="stat"><span>Protocols accounted</span><b>' + acc.total + '</b><small>' + acc.live + ' live · ' + acc.excluded + ' excluded · ' + acc.ranked + ' ranked</small></div>' +
-      '<div class="stat"><span>Ranked candidates</span><b>' + acc.ranked + '</b><small>every candidate, no floor trick</small></div>' +
-      '<div class="stat"><span>Odds holdout (hash)</span><b>' + o.hash_split.brier.toFixed(3) + '</b><small>Brier · AUC ' + o.hash_split.auc.toFixed(3) + ' vs baseline ' + o.hash_split.baseline_brier.toFixed(3) + '</small></div>' +
-      '<div class="stat"><span>Odds holdout (time)</span><b>' + o.time_split.brier.toFixed(3) + '</b><small>Brier · AUC ' + o.time_split.auc.toFixed(3) + ' vs baseline ' + o.time_split.baseline_brier.toFixed(3) + '</small></div>' +
-      '<div class="stat"><span>Value WF / hash split</span><b>x' + v.wf.median_factor_error.toFixed(2) + ' / x' + v.hash_split.median_factor_error.toFixed(2) + '</b><small>median factor error · WF latest ' + v.wf.test_n + ' · hash-1 n=' + v.hash_split.test_n + '</small></div>' +
-      '<div class="stat"><span>Bootstrap refits</span><b>' + mc.bootstrap.refits + '</b><small>seeded · rank ranges p5-p95</small></div>';
     document.getElementById('integrity').innerHTML =
       '<b>Integrity:</b> deterministic offline build (same snapshot, same bytes) · snapshot as of ' + esc(DATA.as_of) +
       ' from ' + esc(DATA.source) + ' · every protocol accounted for (' + acc.live + ' + ' + acc.excluded + ' + ' + acc.ranked + ' = ' + acc.total +
@@ -103,12 +94,107 @@
     document.getElementById('mcard-farm').innerHTML =
       '<h3>Farm verdicts — $' + FARM.hurdle_per_hour + '/hour hurdle</h3>' +
       '<span class="big">' + fs.counts.FARM + ' FARM · ' + fs.counts.WATCH + ' WATCH · ' + fs.counts.WAIT + ' WAIT · ' + fs.counts.SKIP + ' SKIP</span><br>' +
-      'Cash cost <b>$' + FARM.cost_usd + '</b>: $' + FARM.gas_fees_usd + ' gas/fees over ' + FARM.weeks + ' weeks + $' + FARM.opportunity_cost_usd +
-      ' capital opportunity cost — the $' + FARM.position_usd + ' position is retained by the farmer, not consumed. ' + FARM.hours +
-      ' h total. Airdrop pool ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% of launch value (typical range 5-10%); capture scenarios ' +
-      oneIn(FARM.capture_conservative) + ' conservative / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) + ' optimistic. ' +
-      'Base rationale: ~20k eligible wallets, points-weighted; a consistently active top-decile farmer earns ~3.3x the median share, effective ≈1/6000. ' +
-      'Hurdle $' + FARM.hurdle_per_hour + '/h: the activity is mostly passive monitoring between weekly actions. Best base EV/hour: <b>' + fmtUsd(fs.best_per_hour) + '</b>.';
+      'Cash cost <b>$' + FARM.cost_usd + '</b> ($' + FARM.gas_fees_usd + ' gas/fees + $' + FARM.opportunity_cost_usd +
+      ' opportunity cost; the $' + FARM.position_usd + ' position is retained, not consumed), ' + FARM.hours +
+      ' h. Pool ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% of launch value; capture ' +
+      oneIn(FARM.capture_conservative) + ' / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) +
+      ' (~20k wallets, points-weighted; top-decile activity ≈3.3x median share). Best base EV/hour: <b>' + fmtUsd(fs.best_per_hour) + '</b>.';
+  }
+
+  // ----------------------------------------------------------------- cover
+  // The first screen: headline held-out evidence, the 758 accounting, the
+  // board's top 5 decomposed, and two charts. Sized to survive being
+  // shrunk to a contact sheet: numbers first, prose last.
+  function calibrationChart() {
+    var bins = mc.odds.calibration || [];
+    var w = 520, h = 150, pad = 32;
+    function px(x) { return pad + x * (w - pad * 2); }
+    function py(y) { return h - pad - y * (h - pad * 2); }
+    var pts = bins.map(function (b) {
+      var r = 4 + Math.sqrt(b.n) * 0.9;
+      return '<circle cx="' + px(b.mean_pred).toFixed(1) + '" cy="' + py(b.obs_rate).toFixed(1) + '" r="' + r.toFixed(1) + '" fill="#38bdf8" fill-opacity="0.85" stroke="#0a111f" stroke-width="1"/>' +
+        '<text x="' + px(b.mean_pred).toFixed(1) + '" y="' + (py(b.obs_rate) - r - 3).toFixed(1) + '" fill="#e6edf7" font-size="11" text-anchor="middle">' + Math.round(b.obs_rate * 100) + '%</text>';
+    }).join('');
+    return '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Odds calibration chart">' +
+      '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#0d1626"/>' +
+      '<line x1="' + px(0) + '" y1="' + py(0) + '" x2="' + px(1) + '" y2="' + py(1) + '" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4"/>' +
+      '<line x1="' + px(0) + '" y1="' + py(0) + '" x2="' + px(1) + '" y2="' + py(0) + '" stroke="#3b5079"/>' +
+      '<line x1="' + px(0) + '" y1="' + py(0) + '" x2="' + px(0) + '" y2="' + py(1) + '" stroke="#3b5079"/>' + pts +
+      '<text x="' + px(0.5) + '" y="' + (h - 8) + '" fill="#93a5c2" font-size="12" text-anchor="middle">predicted token odds →</text>' +
+      '<text x="10" y="16" fill="#93a5c2" font-size="12">observed live rate</text></svg>';
+  }
+
+  function sizeCurveMini() {
+    var v = mc.value;
+    var w = 520, h = 150, pad = 32;
+    var xs = rows.map(function (x) { return Math.log10(Math.max(x.tvl_usd, 1)); });
+    var ys = rows.map(function (x) { return Math.log10(Math.max(x.launch_value_usd, 1)); });
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+    var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+    function px(x) { return pad + (x - x0) / Math.max(x1 - x0, 0.001) * (w - pad * 2); }
+    function py(y) { return h - pad - (y - y0) / Math.max(y1 - y0, 0.001) * (h - pad * 2); }
+    var dots = rows.map(function (x) {
+      var top = x.rank <= 5;
+      return '<circle cx="' + px(Math.log10(Math.max(x.tvl_usd, 1))).toFixed(1) + '" cy="' + py(Math.log10(Math.max(x.launch_value_usd, 1))).toFixed(1) + '" r="' + (top ? 4.5 : 2.2) + '" fill="' + (top ? '#fbbf24' : '#38bdf8') + '" opacity="' + (top ? 1 : 0.45) + '"/>';
+    }).join('');
+    var curvePts = [];
+    for (var t = 0; t <= 24; t++) {
+      var xv = x0 + (x1 - x0) * t / 24;
+      curvePts.push(px(xv).toFixed(1) + ',' + py(v.a + v.b * xv + v.c * xv * xv + Math.log10(v.wf.calibration_factor)).toFixed(1));
+    }
+    return '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Fitted size curve over all candidates">' +
+      '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#0d1626"/>' +
+      '<polyline points="' + curvePts.join(' ') + '" fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 4"/>' + dots +
+      '<text x="' + px((x0 + x1) / 2) + '" y="' + (h - 8) + '" fill="#93a5c2" font-size="12" text-anchor="middle">TVL (log) →</text>' +
+      '<text x="10" y="16" fill="#93a5c2" font-size="12">launch value (log)</text></svg>';
+  }
+
+  function renderCover() {
+    var v = mc.value;
+    var o = mc.odds;
+    var acc = mc.accounting;
+    var fs = mc.farm_summary;
+    var ols = v.extra_regressor_test.filter(function (t) { return t.regressors.indexOf('OLS') !== -1; })[0];
+    var tiles =
+      '<div class="tile"><span class="tlabel">Launch value · held-out error</span>' +
+      '<span class="tbig">x' + v.wf_expanding.median_factor_error.toFixed(2) + ' <small>expanding WF</small></span>' +
+      '<span class="tsub">Expanding-window walk-forward (' + v.wf_expanding.test_n + ' judged). Stricter splits: walk-forward <b>x' + v.wf.median_factor_error.toFixed(2) + '</b> (latest ' + v.wf.test_n + '), hash <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (n=' + v.hash_split.test_n + '). Bagged Huber + sector peers; beat OLS x' + ols.median_factor_error.toFixed(2) + '/x' + ols.hash_factor_error.toFixed(2) + ' on both.</span></div>' +
+      '<div class="tile"><span class="tlabel">Token odds · held-out</span>' +
+      '<span class="tbig">' + o.hash_split.brier.toFixed(3) + ' <small>Brier · AUC ' + o.hash_split.auc.toFixed(3) + '</small></span>' +
+      '<span class="tsub">Hash holdout n=' + o.hash_split.holdout_n + ' vs baseline ' + o.hash_split.baseline_brier.toFixed(3) + '. Time split ' + o.time_split.brier.toFixed(3) + ' · AUC ' + o.time_split.auc.toFixed(3) + ' (n=' + o.time_split.holdout_n + '). Peer cohorts from the training slice only.</span></div>' +
+      '<div class="tile"><span class="tlabel">Accounting · every protocol placed</span>' +
+      '<span class="tbig">' + acc.total + ' <small>= ' + acc.live + ' + ' + acc.excluded + ' + ' + acc.ranked + '</small></span>' +
+      '<span class="acctbar"><i class="a-live" style="width:' + (acc.live / acc.total * 100).toFixed(1) + '%"></i><i class="a-excl" style="width:' + (acc.excluded / acc.total * 100).toFixed(1) + '%"></i><i class="a-rank" style="width:' + (acc.ranked / acc.total * 100).toFixed(1) + '%"></i></span>' +
+      '<span class="acctkey"><span><b>' + acc.live + '</b> live-token</span><span><b>' + acc.excluded + '</b> excluded</span><span><b>' + acc.ranked + '</b> ranked</span></span>' +
+      '<span class="tsub">Watchlist ' + rows.filter(function (r) { return r.on_watchlist; }).length + '/' + DATA.watchlist_size + ' on the board.</span></div>' +
+      '<div class="tile"><span class="tlabel">Farm verdicts · $' + FARM.hurdle_per_hour + '/hour hurdle</span>' +
+      '<span class="tbig">' + fs.counts.FARM + ' FARM <small>· ' + fs.counts.WATCH + ' WATCH</small></span>' +
+      '<span class="tsub">Best base EV/hour <b>' + fmtPerHour(fs.best_per_hour) + '</b> at capture ' + oneIn(FARM.capture_base) + '. ' + fs.counts.WAIT + ' WAIT · ' + fs.counts.SKIP + ' SKIP. $' + FARM.cost_usd + ' cash cost; $' + FARM.position_usd + ' position retained.</span></div>';
+    var top5 = rows.slice(0, 5).map(function (r) {
+      return '<tr data-slug="' + esc(r.slug) + '"><td class="rk">' + r.rank + '</td>' +
+        '<td><span class="pn">' + esc(r.name) + '</span><span class="pc">' + esc(r.category) + ' · TVL ' + fmtUsd(r.tvl_usd) + ' · 7d ' + fmtPct(r.change_7d) + '</span></td>' +
+        '<td class="num"><span class="ev">' + fmtUsd(r.implied_value_usd) + '</span><span class="decomp">' + fmtUsd(r.launch_value_usd) + ' launch x ' + Math.round(r.token_odds * 100) + '% odds</span></td>' +
+        '<td class="num">#' + r.rank_p5 + '-#' + r.rank_p95 + '<span class="decomp">bootstrap range</span></td>' +
+        '<td class="num ' + (basePerHour(r) >= 0 ? 'pos' : 'neg') + '">' + fmtPerHour(basePerHour(r)) + '</td>' +
+        '<td><span class="vbadge v-' + r.verdict + '">' + r.verdict + '</span></td></tr>';
+    }).join('');
+    document.getElementById('cover').innerHTML =
+      '<div class="cover-tiles">' + tiles + '</div>' +
+      '<div class="cover-main">' +
+        '<div class="cover-panel"><h2>Board — top 5 of ' + rows.length + ' <span class="sub">by expected value = launch value x token odds · click a row for its decomposition</span></h2>' +
+        '<table class="top5"><thead><tr><th>#</th><th>Protocol</th><th class="num">Expected value</th><th class="num">Rank range</th><th class="num">Base EV/h</th><th>Verdict</th></tr></thead><tbody>' + top5 + '</tbody></table>' +
+        '<p class="cnote" style="color:var(--muted);font-size:13.5px;margin:8px 0 0">Rank ranges from ' + mc.bootstrap.refits + ' seeded bootstrap refits of both models (p5-p95). The full board of ' + rows.length + ' follows below, searchable and filterable.</p></div>' +
+        '<div class="cover-charts">' +
+          '<div class="chartbox"><h3>Odds calibration — hash holdout (n=' + o.hash_split.holdout_n + ')</h3>' + calibrationChart() +
+          '<p class="cnote">Predicted odds vs observed live-token rate per bin (dot size = bin n); dashed = perfect calibration. Brier ' + o.hash_split.brier.toFixed(3) + ' vs ' + o.hash_split.baseline_brier.toFixed(3) + ' baseline.</p></div>' +
+          '<div class="chartbox"><h3>Fitted size curve — all ' + rows.length + ' candidates</h3>' + sizeCurveMini() +
+          '<p class="cnote">Dashed: 10<sup>' + v.a.toFixed(2) + ' ' + fmtSigned(v.b, 2) + '·log10(TVL) ' + fmtSigned(v.c, 3) + '·log10(TVL)<sup>2</sup></sup> x calibration ' + v.wf.calibration_factor.toFixed(3) + ', fitted on ' + v.n_fit + ' live protocols. Gold dots: top 5.</p></div>' +
+        '</div>' +
+      '</div>' +
+      '<p class="cover-foot"><b>How to read this radar:</b> expected value ranks the board; the verdict prices farming it ($' + FARM.cost_usd + ' cash cost, ' + FARM.hours + ' h, ' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% pool, capture ' + oneIn(FARM.capture_conservative) + ' / <b>' + oneIn(FARM.capture_base) + ' base</b> / ' + oneIn(FARM.capture_optimistic) + '). Every row below decomposes value, odds, uncertainty and farm plan. Research only.</p>';
+    document.querySelectorAll('#cover tr[data-slug]').forEach(function (tr) {
+      tr.addEventListener('click', function () { selectRow(tr.getAttribute('data-slug')); });
+    });
   }
 
   // ------------------------------------------------------------------ board
@@ -178,6 +264,26 @@
     });
     document.getElementById('rows').innerHTML = html;
     document.getElementById('count').textContent = 'Showing ' + view.length + ' of ' + rows.length + ' ranked candidates.';
+    // A verdict filter raises a scenario banner and enlarges the rows, so
+    // a filtered view reads as a finding (counts under one stated model),
+    // not as a truncated board.
+    var verdictSel = document.getElementById('verdict').value;
+    var banner = document.getElementById('verdict-banner');
+    document.body.classList.toggle('bigrows', verdictSel !== 'all' && view.length > 0 && view.length <= 20);
+    if (verdictSel !== 'all') {
+      var fs = mc.farm_summary;
+      banner.innerHTML =
+        '<span class="vbig">' + view.length + ' ' + verdictSel + '</span> of ' + rows.length + ' ranked candidates under the stated scenario model — ' +
+        'cash cost <b>$' + FARM.cost_usd + '</b> ($' + FARM.gas_fees_usd + ' gas/fees + $' + FARM.opportunity_cost_usd + ' opportunity cost; the $' + FARM.position_usd +
+        ' position is retained, not consumed), <b>' + FARM.hours + ' h</b>, airdrop pool <b>' + (FARM.airdrop_pool_share * 100).toFixed(1) + '%</b> of launch value, ' +
+        'capture <b>' + oneIn(FARM.capture_base) + ' base</b> (' + oneIn(FARM.capture_conservative) + ' conservative / ' + oneIn(FARM.capture_optimistic) + ' optimistic), hurdle <b>$' + FARM.hurdle_per_hour + '/hour</b>. ' +
+        'Full split: <b>' + fs.counts.FARM + ' FARM · ' + fs.counts.WATCH + ' WATCH · ' + fs.counts.WAIT + ' WAIT · ' + fs.counts.SKIP + ' SKIP</b>. ' +
+        'FARM needs base EV/hour &ge; $' + FARM.hurdle_per_hour + ' with odds &ge; ' + Math.round(FARM.farm_min_odds * 100) + '%; each row\'s detail shows all three scenario EV/hour values and its hurdle break-even capture.';
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      banner.innerHTML = '';
+    }
     var empty = document.getElementById('empty');
     if (view.length === 0) {
       var verdict = document.getElementById('verdict').value;
@@ -189,9 +295,8 @@
       }).join('');
       empty.innerHTML =
         '<b>No protocol matches this filter under the stated scenario model.</b> ' +
-        'Cash cost $' + FARM.cost_usd + ' ($' + FARM.gas_fees_usd + ' gas/fees + $' + FARM.opportunity_cost_usd + ' opportunity cost; the $' + FARM.position_usd +
-        ' position is retained, not consumed), ' + FARM.hours + ' hours, a ' + (FARM.airdrop_pool_share * 100).toFixed(1) +
-        '% airdrop pool, base capture ' + oneIn(FARM.capture_base) + ', hurdle $' + FARM.hurdle_per_hour + '/hour. The five strongest candidates by base EV/hour:' +
+        'Cash cost $' + FARM.cost_usd + ' (the $' + FARM.position_usd + ' position is retained), ' + FARM.hours + ' hours, ' +
+        (FARM.airdrop_pool_share * 100).toFixed(1) + '% pool, base capture ' + oneIn(FARM.capture_base) + ', hurdle $' + FARM.hurdle_per_hour + '/hour. Five strongest by base EV/hour:' +
         '<table><thead><tr><th>#</th><th>Protocol</th><th class="num">Expected</th><th class="num">Odds</th><th class="num">Base EV/h</th><th>Verdict</th></tr></thead><tbody>' + nearRows + '</tbody></table>' +
         '<p class="note">Each row ships its hurdle break-even capture (1 in N) in the detail panel: capture more than that share of the pool and the row clears $' + FARM.hurdle_per_hour + '/hour.</p>';
       empty.hidden = false;
@@ -277,6 +382,7 @@
     document.getElementById('detail').innerHTML =
       '<h2>' + esc(r.name) + (r.on_watchlist ? '<span class="badge">WATCHLIST</span>' : '') + ' <span class="vbadge v-' + r.verdict + '">' + r.verdict + '</span></h2>' +
       '<div class="slug">' + esc(r.slug) + ' · board rank #' + r.rank + ' of ' + rows.length + ' · bootstrap rank range #' + r.rank_p5 + '-#' + r.rank_p95 + '</div>' +
+      '<div class="dgrid"><div>' +
       '<div class="kv">' +
         '<span>Expected value</span><b>' + fmtFull(r.implied_value_usd) + '</b>' +
         '<span>Bootstrap EV (p5-p95)</span><b>' + fmtUsd(r.ev_p5) + ' - ' + fmtUsd(r.ev_p95) + '</b>' +
@@ -296,6 +402,7 @@
       '</div>' +
       '<h3>Odds decomposition (log-odds by group)</h3>' + partBars(r) +
       '<p class="note">Group contributions sum (with the bias) to the log-odds behind the ' + Math.round(r.token_odds * 100) + '% odds. Groups dropped by the held-out ablation contribute 0.</p>' +
+      '</div><div>' +
       '<h3>Farm economics (scenario model)</h3><div class="wf">' +
         '<div><span>Airdrop pool if launched (' + (FARM.airdrop_pool_share * 100).toFixed(1) + '% of launch; typical range 5-10%)</span><b>' + fmtFull(FARM.airdrop_pool_share * r.launch_value_usd) + '</b></div>' +
         '<div><span>Cash cost ($' + FARM.gas_fees_usd + ' gas/fees + $' + FARM.opportunity_cost_usd + ' opportunity; $' + FARM.position_usd + ' position retained, not consumed)</span><b>' + fmtFull(r.farm_cost_usd) + '</b></div>' +
@@ -304,14 +411,14 @@
         '<div><span>Optimistic capture ' + oneIn(FARM.capture_optimistic) + ': farm EV ' + fmtFull(r.ev_farm_optimistic_usd) + '</span><b class="' + (r.ev_per_hour_optimistic >= 0 ? 'pos' : 'neg') + '">' + fmtPerHour(r.ev_per_hour_optimistic) + '</b></div>' +
         '<div><span>EV/hour = (farm EV - $' + FARM.cost_usd + ') / ' + FARM.hours + ' h, vs $' + FARM.hurdle_per_hour + '/hour hurdle</span><b>' + (r.ev_per_hour_base >= FARM.hurdle_per_hour ? 'clears hurdle' : 'below hurdle') + '</b></div>' +
         '<div><span>Hurdle break-even capture (base EV/hour = $' + FARM.hurdle_per_hour + ')</span><b>' + breakevenLabel(r) + ' of pool</b></div>' +
-      '</div><p class="note">' + esc(verdictWhy) + ' Base capture rationale: ~20k eligible wallets, points-weighted; a consistently active top-decile farmer earns ~3.3x the median share, effective ≈1/6000. Hurdle rationale: $' + FARM.hurdle_per_hour + '/hour opportunity cost — the activity is mostly passive monitoring between weekly actions.</p>' +
+      '</div><p class="note">' + esc(verdictWhy) + ' Base capture ≈1/6000 (~20k wallets, points-weighted, top-decile ≈3.3x median); hurdle $' + FARM.hurdle_per_hour + '/hour opportunity cost.</p>' +
       '<h3>Costed farm plan</h3><ol>' + steps + '</ol>' +
-      '<p class="note">Plan totals match the stated model: $' + FARM.cost_usd + ' cash cost ($' + FARM.gas_fees_usd + ' gas/fees + $' + FARM.opportunity_cost_usd + ' opportunity cost; the $' + FARM.position_usd + ' position stays yours) and ' + FARM.hours + ' hours over ' + FARM.weeks + ' weeks. Research only: points may never convert, and any future token can be worth zero. Verify audits and official channels before depositing.</p>' +
+      '<p class="note">Plan totals match the model: $' + FARM.cost_usd + ' cash cost (the $' + FARM.position_usd + ' position stays yours), ' + FARM.hours + ' hours over ' + FARM.weeks + ' weeks. Research only: points may never convert; verify audits and official channels before depositing.</p>' +
       '<h3>Uncertainty (' + mc.bootstrap.refits + ' bootstrap refits)</h3><div class="wf">' +
         '<div><span>Rank range (p5-p95)</span><b>#' + r.rank_p5 + ' - #' + r.rank_p95 + '</b></div>' +
         '<div><span>Expected-value interval (p5-p95)</span><b>' + fmtUsd(r.ev_p5) + ' - ' + fmtUsd(r.ev_p95) + '</b></div>' +
       '</div>' + rangeBar(r) +
-      '<h3>Fitted size curve</h3>' + sizeCurve(r);
+      '<h3>Fitted size curve</h3>' + sizeCurve(r) + '</div></div>';
   }
 
   // ------------------------------------------------------------ model section
@@ -330,9 +437,9 @@
     }).join('');
     document.getElementById('panel-value').innerHTML =
       '<h3>Launch value — ' + esc(v.method) + '</h3>' +
-      '<p>Four candidate estimators were fitted on the <b>' + v.n_fit + '</b> live protocols reporting a market cap and judged on two held-out splits; the winner ships only because it beat the plain v3 OLS curve on <b>both</b>. Size-curve component: <b>log<sub>10</sub>(mcap) = ' + v.a.toFixed(4) + ' ' + fmtSigned(v.b, 4) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 4) + '·log<sub>10</sub>(TVL)<sup>2</sup></b>, plus age, momentum, chain breadth, an Ethereum flag and the sector peer offsets below. The curve stays sublinear over the board range: larger TVL carries a lower mcap/TVL multiple.</p>' +
-      '<p><b>Walk-forward validation</b> (listed_at order, ' + v.wf.dated_n + ' dated fit rows): fit on the earliest ' + v.wf.fit_n + ', calibrate a median-ratio correction of <b>x' + v.wf.calibration_factor.toFixed(4) + '</b> on the next ' + v.wf.calib_n + ', then judge on the untouched latest ' + v.wf.test_n + ': <b>median factor error x' + v.wf.median_factor_error.toFixed(2) + '</b>, median pred/actual ratio ' + v.wf.median_ratio.toFixed(3) + '. The final model refits on all ' + v.n_fit + ' rows and applies that calibration.</p>' +
-      '<p><b>Hash-split validation</b> (two-split discipline: walk-forward by time AND hash split): fit on the FNV-1a hash-0 live-mcap rows (n=' + v.hash_split.fit_n + ') and judge on the untouched hash-1 rows (n=' + v.hash_split.test_n + '): <b>median factor error x' + v.hash_split.median_factor_error.toFixed(2) + '</b>, median pred/actual ratio ' + v.hash_split.median_ratio.toFixed(3) + ' (no calibration). <b>Expanding-window walk-forward</b> (refit before each later block, ' + v.wf_expanding.blocks + ' blocks, ' + v.wf_expanding.test_n + ' judged rows): <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b>. Launch values remain order-of-magnitude estimates — the residual scatter around any TVL curve is wide — which is why every row also ships a bootstrap interval. The error is reported, not hidden.</p>' +
+      '<p>Four candidates fitted on the <b>' + v.n_fit + '</b> live protocols with a market cap, judged on two held-out splits; the winner ships only because it beat the plain OLS curve on <b>both</b>. Size curve: <b>log<sub>10</sub>(mcap) = ' + v.a.toFixed(4) + ' ' + fmtSigned(v.b, 4) + '·log<sub>10</sub>(TVL) ' + fmtSigned(v.c, 4) + '·log<sub>10</sub>(TVL)<sup>2</sup></b>, plus age, momentum, breadth, Ethereum flag and sector offsets (sublinear: larger TVL, lower mcap/TVL).</p>' +
+      '<p><b>Walk-forward</b> (listed_at order, ' + v.wf.dated_n + ' dated rows): fit earliest ' + v.wf.fit_n + ', calibrate <b>x' + v.wf.calibration_factor.toFixed(4) + '</b> on the next ' + v.wf.calib_n + ', judge the untouched latest ' + v.wf.test_n + ': <b>median factor error x' + v.wf.median_factor_error.toFixed(2) + '</b> (median pred/actual ' + v.wf.median_ratio.toFixed(3) + '). Final model refits all ' + v.n_fit + ' rows with that calibration.</p>' +
+      '<p><b>Hash split</b>: fit hash-0 (n=' + v.hash_split.fit_n + '), judge untouched hash-1 (n=' + v.hash_split.test_n + '): <b>x' + v.hash_split.median_factor_error.toFixed(2) + '</b> (ratio ' + v.hash_split.median_ratio.toFixed(3) + ', no calibration). <b>Expanding-window WF</b> (' + v.wf_expanding.blocks + ' blocks, ' + v.wf_expanding.test_n + ' judged): <b>x' + v.wf_expanding.median_factor_error.toFixed(2) + '</b>. Scatter around any TVL curve is wide, so launch values are order-of-magnitude — hence the bootstrap interval on every row. Error reported, not hidden.</p>' +
       '<table><thead><tr><th>Candidate estimator</th><th class="num">WF factor</th><th class="num">Hash factor</th><th class="num">WF median ratio</th><th>Verdict</th></tr></thead><tbody>' + testRows + '</tbody></table>' +
       '<table><thead><tr><th>Sector peer offset</th><th class="num">Factor</th></tr></thead><tbody>' + sectorRows + '</tbody></table>' +
       '<table><thead><tr><th>TVL band (peer check)</th><th class="num">Live n</th><th class="num">Median mcap/TVL</th></tr></thead><tbody>' + bandRows + '</tbody></table>' +
@@ -344,7 +451,7 @@
     var w = o.weights;
     document.getElementById('panel-odds').innerHTML =
       '<h3>Token odds — peer-cohort logistic regression</h3>' +
-      '<p>' + esc(o.fit.method) + ' (ridge lambda ' + o.fit.lam + ', bias exempt) on all ' + acc.total + ' protocols, live-token = 1. Features: size (log TVL, square, interactions), age, 7d momentum, chain breadth, chain flags, category one-hots, peer-cohort live rates (category, sector, category x chain, category x TVL-band, category x age-band, listing-year cohorts, chain rates, kNN peer fraction), top-chain identity flags, and name/peer-relative extras. Every peer statistic is computed from the training slice only — held-out rows never contribute to their own peer features.</p>' +
+      '<p>' + esc(o.fit.method) + ' (ridge lambda ' + o.fit.lam + ', bias exempt) on all ' + acc.total + ' protocols, live-token = 1. Features: size, age, momentum, breadth, chain flags, category one-hots, peer-cohort live rates (category, sector, category x chain/TVL-band/age-band, listing-year, chain rates, kNN peer fraction), top-chain flags, name/peer extras. Peer statistics come from the training slice only — held-out rows never feed their own features.</p>' +
       '<table><thead><tr><th>Held-out split</th><th class="num">Fit / holdout</th><th class="num">Brier</th><th class="num">AUC</th><th class="num">Baseline Brier</th></tr></thead><tbody>' +
       '<tr><td>Slug-hash half split</td><td class="num">' + o.hash_split.fit_n + ' / ' + o.hash_split.holdout_n + '</td><td class="num"><b>' + o.hash_split.brier.toFixed(4) + '</b></td><td class="num">' + o.hash_split.auc.toFixed(4) + '</td><td class="num">' + o.hash_split.baseline_brier.toFixed(4) + '</td></tr>' +
       '<tr><td>listed_at time split</td><td class="num">' + o.time_split.fit_n + ' / ' + o.time_split.holdout_n + '</td><td class="num"><b>' + o.time_split.brier.toFixed(4) + '</b></td><td class="num">' + o.time_split.auc.toFixed(4) + '</td><td class="num">' + o.time_split.baseline_brier.toFixed(4) + '</td></tr>' +
@@ -366,7 +473,7 @@
       '<tr><td>Ranked candidates</td><td class="num">' + acc.ranked + '</td><td>pre-token minus excluded; watchlist overrides exclusion</td></tr>' +
       '<tr><td><b>Universe</b></td><td class="num"><b>' + acc.total + '</b></td><td>' + acc.live + ' + ' + acc.excluded + ' + ' + acc.ranked + ' = ' + acc.total + '</td></tr>' +
       '</tbody></table>' +
-      '<p>Pre-token total ' + acc.pretoken + ' = ' + acc.excluded + ' excluded + ' + acc.ranked + ' ranked. Excluded products are wrapped, staked, bridged or exchange products of tokens that already trade (Bridge, Canonical Bridge, Liquid Staking, Liquid Restaking, Restaked BTC, CEX categories; wrapped/staked/staking names; major-exchange prefixes) — not launches still to come, so they are never ranked. All ' + DATA.watchlist_size + ' watchlist slugs are on the board.</p>' +
+      '<p>Pre-token ' + acc.pretoken + ' = ' + acc.excluded + ' excluded + ' + acc.ranked + ' ranked. Excluded = wrapped/staked/bridged/exchange products of tokens that already trade (Bridge, Canonical Bridge, Liquid Staking/Restaking, Restaked BTC, CEX; wrapped/staked names; exchange prefixes) — never ranked. All ' + DATA.watchlist_size + ' watchlist slugs are on the board.</p>' +
       '<p class="note">Bootstrap: ' + mc.bootstrap.refits + ' refits resample both training sets (mulberry32, seed ' + mc.bootstrap.seed + '), refit both models and re-rank; rank ranges and EV intervals are the p5-p95 percentiles.</p>';
 
     var fs = mc.farm_summary;
@@ -384,7 +491,7 @@
       '<tr><td>Capture — optimistic</td><td class="num">' + oneIn(FARM.capture_optimistic) + ' of pool</td></tr>' +
       '<tr><td>Opportunity-cost hurdle</td><td class="num">$' + FARM.hurdle_per_hour + '/hour</td></tr>' +
       '</tbody></table>' +
-      '<p>Base capture rationale: ~20k eligible wallets, points-weighted; a consistently active top-decile farmer earns ~3.3x the median share, effective ≈1/6000. Hurdle rationale: $' + FARM.hurdle_per_hour + '/hour opportunity cost — the activity is mostly passive monitoring between weekly actions. EV_farm(scenario) = odds x 0.075 x launch value x capture; base EV/hour = (EV_farm_base - $' + FARM.cost_usd + ') / ' + FARM.hours + '. Verdicts: FARM if base EV/hour &ge; $' + FARM.hurdle_per_hour + ' and odds &ge; ' + Math.round(FARM.farm_min_odds * 100) + '%; WATCH if base EV/hour &ge; $' + FARM.watch_per_hour + '; WAIT if the 7d change is below -25% regardless; else SKIP. Each row also ships its hurdle break-even capture (the 1-in-N share at which base EV/hour equals $' + FARM.hurdle_per_hour + ').</p>' +
+      '<p>Base capture: ~20k wallets, points-weighted; top-decile activity ≈3.3x median share ≈1/6000. Hurdle: $' + FARM.hurdle_per_hour + '/hour opportunity cost (mostly passive monitoring). EV_farm = odds x 0.075 x launch x capture; base EV/hour = (EV_farm_base - $' + FARM.cost_usd + ') / ' + FARM.hours + '. FARM: base EV/hour &ge; $' + FARM.hurdle_per_hour + ' and odds &ge; ' + Math.round(FARM.farm_min_odds * 100) + '%; WATCH &ge; $' + FARM.watch_per_hour + '; WAIT on a 7d drop beyond -25%; else SKIP. Each row ships its break-even capture (1-in-N at $' + FARM.hurdle_per_hour + '/hour).</p>' +
       '<p><b>Outcome: ' + fs.counts.FARM + ' FARM · ' + fs.counts.WATCH + ' WATCH · ' + fs.counts.WAIT + ' WAIT · ' + fs.counts.SKIP + ' SKIP.</b> ' + esc(fs.note) + '</p>';
 
     var liveNames = DATA.lanes.live_top.map(function (p) { return esc(p.name) + ' (' + fmtUsd(p.mcap_usd) + ')'; }).join(', ');
@@ -419,10 +526,14 @@
     if (p.watch === '1' || p.watch === 'yes') document.getElementById('watchonly').checked = true;
     if (p.sort) document.getElementById('sort').value = p.sort;
     var detail = p.detail || p.slug;
+    if (detail) document.body.classList.add('focus');
     selectRow(detail && rows.some(function (r) { return r.slug === detail; }) ? detail : rows[0].slug);
     if (detail) {
       var el = document.getElementById('detail');
       if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
+    } else if (p.verdict) {
+      var ctl = document.querySelector('.controls');
+      if (ctl && ctl.scrollIntoView) ctl.scrollIntoView({ block: 'start' });
     }
   }
 
@@ -458,6 +569,7 @@
   });
 
   renderHero();
+  renderCover();
   renderModelStrip();
   fillCategories();
   renderModelSection();
