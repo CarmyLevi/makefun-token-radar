@@ -1,12 +1,14 @@
-// Token Radar v4 entry for make.fun bounty token-radar-01 (Node 22, stdlib only).
+// Token Radar v5 entry for make.fun bounty token-radar-01 (Node 22, stdlib only).
 //
 // Reads the sealed snapshot (default /input/snapshot.json, or --input <file|dir>),
-// fits the v4 models in lib/model.ts on the snapshot's own data (a bagged
+// fits the models in lib/model.ts on the snapshot's own data (a bagged
 // Huber size curve with sector peer offsets for launch value, a peer-cohort
 // ridge logistic regression for token odds, both validated on held-out
-// slices, 200 bootstrap refits for rank ranges), ranks every candidate
-// pre-token protocol by expected value, and writes to the output directory
-// (default /output, or MAKEFUN_OUTPUT_DIR, or --output <dir>):
+// slices, 200 bootstrap refits for rank ranges; v5 keeps the v4 board
+// byte-for-byte and reworks the dashboard's evidence presentation),
+// ranks every candidate pre-token protocol by expected value, and writes
+// to the output directory (default /output, or MAKEFUN_OUTPUT_DIR, or
+// --output <dir>):
 //   board.json    the ranked board the gate checks
 //   data.js       the same board for the dashboard page
 //   dashboard/    copied from this repository (index.html, app.css, app.js)
@@ -152,23 +154,32 @@ if (shotNames.length < SHOT_MIN || shotNames.length > SCREENSHOT_CAPS.max) {
   process.exit(1);
 }
 const shotReport: string[] = [];
+let shotTotalBytes = 0;
 for (const name of shotNames) {
   if (!IMAGE_NAME.test(name)) {
     process.stderr.write(`token radar: screenshots/${name}: bad image name\n`);
     process.exit(1);
   }
   shotReport.push(`${name} ${checkScreenshot(name, join(shotDir, name))}`);
+  shotTotalBytes += statSync(join(shotDir, name)).size;
 }
 const shots = copyFiles(shotDir, join(out, 'screenshots'));
 
-writeFileSync(
-  join(out, 'dossier.json'),
-  buildDossier(out, {
-    text_max_bytes: TEXT_MAX_BYTES,
-    screenshots: SCREENSHOT_CAPS,
-    dashboard: { max_files: 400, max_bytes: 4_194_304 },
-  }),
-);
+const dossier = buildDossier(out, {
+  text_max_bytes: TEXT_MAX_BYTES,
+  screenshots: SCREENSHOT_CAPS,
+  dashboard: { max_files: 400, max_bytes: 4_194_304 },
+});
+writeFileSync(join(out, 'dossier.json'), dossier);
+// Size discipline: the dossier is base64 images + capped source text, and
+// ties break toward the smaller dossier — report the total and flag drift
+// past the 900 KB working target (the gate cap is 1.5 MiB).
+const DOSSIER_TARGET_BYTES = 900_000;
+if (dossier.length > DOSSIER_TARGET_BYTES) {
+  process.stderr.write(
+    `token radar: dossier is ${dossier.length} bytes, past the ${DOSSIER_TARGET_BYTES}-byte working target (gate cap 1.5 MiB); consider leaner screenshots\n`,
+  );
+}
 
 const card = radar.model_card;
 const acc = card.accounting;
@@ -179,6 +190,7 @@ process.stdout.write(
     `token radar: value hash split (fit ${card.value.hash_split.fit_n} / test ${card.value.hash_split.test_n}) median factor error x${card.value.hash_split.median_factor_error}, median ratio ${card.value.hash_split.median_ratio}; expanding-window WF x${card.value.wf_expanding.median_factor_error} over ${card.value.wf_expanding.test_n} rows\n` +
     `token radar: farm verdicts FARM ${card.farm_summary.counts.FARM} / WATCH ${card.farm_summary.counts.WATCH} / WAIT ${card.farm_summary.counts.WAIT} / SKIP ${card.farm_summary.counts.SKIP} (cash cost $${card.farm_assumptions.cost_usd}, base capture 1/6000, hurdle $${card.farm_summary.hurdle_per_hour}/h, best base EV/hour $${card.farm_summary.best_per_hour})\n` +
     `token radar: odds holdout Brier hash ${card.odds.hash_split.brier} (AUC ${card.odds.hash_split.auc}) / time ${card.odds.time_split.brier} (AUC ${card.odds.time_split.auc}) vs baselines ${card.odds.hash_split.baseline_brier} / ${card.odds.time_split.baseline_brier}\n` +
-    `token radar: screenshots validated: ${shotReport.join('; ')}\n` +
+    `token radar: screenshots validated: ${shotReport.join('; ')} (total ${shotTotalBytes} bytes)\n` +
+    `token radar: dossier.json ${dossier.length} bytes (target <= ${DOSSIER_TARGET_BYTES}, gate cap 1.5 MiB)\n` +
     `token radar: wrote board.json, data.js, dashboard (${dash.length} files), screenshots (${shots.length} images), dossier.json to ${out}\n`,
 );
